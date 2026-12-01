@@ -326,6 +326,8 @@ func TestConfig_Sanitize(t *testing.T) {
 				MaxConnIdleTime:   -time.Second,
 				HealthCheckPeriod: -time.Second,
 				ConnectTimeout:    -time.Second,
+				StatementTimeout:  -time.Second,
+				LockTimeout:       -time.Second,
 			},
 			after: Config{
 				Address:           "127.0.0.1:5432",
@@ -338,6 +340,8 @@ func TestConfig_Sanitize(t *testing.T) {
 				MaxConnIdleTime:   -time.Second,
 				HealthCheckPeriod: -time.Second,
 				ConnectTimeout:    -time.Second,
+				StatementTimeout:  -time.Second,
+				LockTimeout:       -time.Second,
 			},
 			err: errorstack.NewValidation(
 				errorstack.Entry{Message: "Must not be negative", Path: []any{"config", "max_conns"}},
@@ -346,6 +350,8 @@ func TestConfig_Sanitize(t *testing.T) {
 				errorstack.Entry{Message: "Must not be negative", Path: []any{"config", "max_conn_idle_time"}},
 				errorstack.Entry{Message: "Must not be negative", Path: []any{"config", "health_check_period"}},
 				errorstack.Entry{Message: "Must not be negative", Path: []any{"config", "connect_timeout"}},
+				errorstack.Entry{Message: "Must not be negative", Path: []any{"config", "statement_timeout"}},
+				errorstack.Entry{Message: "Must not be negative", Path: []any{"config", "lock_timeout"}},
 			),
 		},
 		{

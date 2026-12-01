@@ -34,8 +34,9 @@ type graphql struct {
 	// per request, since it registers the duration and size instruments.
 	http *integration.HTTPServer
 
-	// probes answer the liveness and readiness endpoints. They report on the
-	// Service, so readiness covers every integration attached to it.
+	// probes answer the liveness and readiness endpoints, and the status one when it
+	// is enabled. They report on the Service, so readiness covers every integration
+	// attached to it.
 	probes integration.HTTPProbes
 
 	// post is the transport gqlgen serves GraphQL requests with, held so that
@@ -133,6 +134,7 @@ func build(svc *service.Service, cfg *Config) (*graphql, error) {
 		probes: integration.HTTPProbes{
 			CheckHealth: svc.CheckHealth,
 			Readiness:   cfg.Readiness,
+			Status:      cfg.Status,
 		},
 	}
 
@@ -209,8 +211,8 @@ func (g *graphql) buildGQL() {
 	}
 }
 
-// buildMux builds the integration's HTTP serve mux: the health and readiness
-// probes, the GraphQL endpoint (POST, and OPTIONS for the methods it allows),
+// buildMux builds the integration's HTTP serve mux: the health, readiness and, when
+// enabled, status probes, the GraphQL endpoint (POST, and OPTIONS for the methods it allows),
 // GraphiQL when enabled, and the method-not-allowed and not-found fallbacks.
 func (g *graphql) buildMux() {
 	cfg := g.config
@@ -218,6 +220,10 @@ func (g *graphql) buildMux() {
 	g.mux = http.NewServeMux()
 	g.mux.HandleFunc("GET "+integration.PathLiveness, g.probes.HandleLiveness)
 	g.mux.HandleFunc("GET "+integration.PathReadiness, g.probes.HandleReadiness)
+	if g.probes.Status.Enabled {
+		g.mux.HandleFunc("GET "+integration.PathStatus, g.probes.HandleStatus)
+	}
+
 	g.mux.HandleFunc("POST "+cfg.Path, g.handleGraphQL)
 	g.mux.Handle("OPTIONS "+cfg.Path, g.gql)
 	g.mux.HandleFunc(cfg.Path, g.handlerMethodNotAllowed)
@@ -245,7 +251,7 @@ func (g *graphql) handler() http.Handler {
 	if g.config.Middleware != nil {
 		wrapped := g.config.Middleware(inner)
 		h = http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-			if req.URL.Path == integration.PathLiveness || req.URL.Path == integration.PathReadiness {
+			if g.probes.Serves(req.URL.Path) {
 				inner.ServeHTTP(rw, req)
 				return
 			}

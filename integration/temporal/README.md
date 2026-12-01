@@ -21,7 +21,9 @@ The integration has two constructors depending on the service's role:
   client as a **dependency**. Use this for worker services that process workflows
   and activities.
 
-Both dial the server and check its health before returning. The Service owns what
+Both dial the server and check its health before returning, and fail when it cannot
+be reached, unless `Connect` is given an
+[optional connection](#optional-connections). The Service owns what
 they registered from then on: the `*temporal.Client` and `*temporal.Worker` you get
 back start workflows and register implementations, and carry no lifecycle methods.
 
@@ -48,11 +50,16 @@ Used by `temporal.Connect()`, and embedded in `ConfigWorker`.
   Setting it turns TLS on, with the system's root certificates, even when
   `TLS.Enabled` is false. Never serialized to JSON.
 - `DataConverter` (`converter.DataConverter`) — Serialization of workflow and
-  activity arguments and results, and of the Event header. Clients and workers of a
-  namespace must agree on it. Default: the SDK's default converter.
+  activity arguments and results, of an error's details and an activity's heartbeats,
+  and of the Event header. An error's message and stack trace stay as they are.
+  Clients and workers of a namespace must agree on it. Default: the SDK's default
+  converter.
 - `PropagateFullEvent` (`bool`) — Sends the whole `event.Event` in the Event header
   instead of the allow-listed identifiers. See
   [Event propagation](#event-propagation). Default: `false`.
+- `Optional` (`bool`) — Marks the server as one the Service can run without, for a
+  while (see [Optional connections](#optional-connections)). Ignored by
+  `temporal.New()`. Default: `false`.
 - `TLS` (`integration.ConfigTLS`) — TLS settings. See [TLS](#tls).
 
 ### ConfigWorker
@@ -95,6 +102,10 @@ Used by `temporal.New()`.
   in `go.temporal.io/sdk/contrib/sysinfo` brings gopsutil, cgroups and eBPF packages
   into every binary; pass `sysinfo.SysInfoProvider()` to opt in. Experimental in the
   SDK. Default: `nil`, and heartbeats report zero.
+
+How many workflow executions the process keeps in memory between their tasks, 10,000 by
+default, is the process's rather than a worker's: call `temporal.SetWorkflowCacheSize`
+once, before the first `temporal.New`.
 
 A rate limit, a concurrency limit or `StopTimeout` left at zero keeps the default; a
 negative one is a validation error. In JSON, `StopTimeout` is integer nanoseconds.
@@ -304,6 +315,11 @@ status, err := c.QueryWorkflow(ctx, OrderStatus, workflowID, "", temporal.NoInpu
 
 // Send an update and wait for its result.
 order, err := c.UpdateWorkflow(ctx, AddItem, workflowID, "", "item_3")
+
+// Name it, so that sending it again after its answer was lost is answered with the
+// first one's outcome rather than adding the item twice.
+order, err = c.UpdateWorkflow(ctx, AddItem, workflowID, "", "item_3",
+  temporal.WithUpdateID(requestID))
 ```
 
 #### Managing workflows
@@ -317,7 +333,23 @@ err = c.TerminateWorkflow(ctx, workflowID, "", "operator request")
 
 // Read its status and metadata.
 desc, err := c.DescribeWorkflow(ctx, workflowID, "")
+
+// Its memo is still encoded: decode it with the client's DataConverter.
+var requestedBy string
+err = c.DataConverter().FromPayload(desc.Memo.GetFields()["requested_by"], &requestedBy)
 ```
+
+#### Describing a task queue
+
+```go
+description, err := c.DescribeTaskQueue(ctx, "orders", enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+for _, poller := range description.Pollers {
+  // poller.Identity, poller.LastAccessTime
+}
+```
+
+The workers that polled the task queue in the last few minutes, and when each last did. A
+task queue nobody polls has no poller, whether or not it was ever used.
 
 #### Scheduling workflows
 
@@ -336,6 +368,21 @@ request, and updates it otherwise — keeping its state, so a schedule an operat
 paused stays paused. Two replicas creating it at the same time is not an error.
 
 The schedule's ID is `ScheduleOptions.ID`, the workflow's name by default.
+
+`ScheduleOptions.CatchupWindow` is how late a run the server missed may still be started,
+one year by default, and `ScheduleOptions.WorkflowExecutionTimeout` bounds each workflow
+the schedule starts. Set the second on a schedule that skips overlapping runs: a run that
+never closes otherwise holds back every run after it, and nothing says so.
+
+A schedule whose ID the code no longer names is left in place, and goes on starting what
+it starts. Delete it:
+
+```go
+err := c.DeleteSchedule(ctx, "process-order-nightly")
+```
+
+A schedule that does not exist is no error, so a program may delete on every startup one
+it no longer creates.
 `OverlapPolicy` defaults to `SCHEDULE_OVERLAP_POLICY_SKIP`. Whether a schedule
 matches is decided by a fingerprint of the request — workflow, task queue, cron
 expressions, overlap policy and input — recorded in the action's memo under
@@ -619,6 +666,33 @@ once it has stopped, and after it stopped on a fatal error. When either fails, t
 Service's readiness probe answers a generic `503` with no detail; the failure, with
 its `reason`, goes to the log and the span.
 
+### Optional connections
+
+A service whose work does not all need the server, and that handles a request it
+fails itself, sets `ConfigClient.Optional` on the connection it gets from `Connect`.
+Then:
+
+- `Connect` attaches the connection even when the server cannot be reached, and logs
+  a warning. The client dials the server again on the next request; until it
+  answers, requests fail as they do against any server that is down. The server is
+  asked once, for five seconds at most, so one that hangs holds the start no longer.
+- What refuses the connection still fails `Connect`, as it does without the option:
+  credentials, a namespace or a request the server does not accept, and a TLS
+  handshake that fails. That is a configuration to fix, not an outage to wait out. A
+  server that cannot be reached or does not answer is waited out, and so is a name
+  that does not resolve.
+- The health check answers at once, healthy, without asking the server, so an outage
+  leaves every replica ready rather than taking the service out of its load
+  balancer. Watch the `temporal.reachable` gauge instead, which a request every 15
+  seconds keeps current.
+
+```go
+c, err := temporal.Connect(ctx, svc, temporal.ConfigClient{
+  Address:  "127.0.0.1:7233",
+  Optional: true,
+})
+```
+
 ## Shutdown
 
 When the Service stops, the worker stops polling and waits up to
@@ -746,7 +820,13 @@ activity outcomes — are reported through the Service's meter, under the SDK's
 See [Temporal's SDK metrics reference](https://docs.temporal.io/references/sdk-metrics)
 for the full list.
 
+An optional connection also reports `temporal.reachable` (gauge, `1`), by
+`temporal.name`: `1` when the server answered the last time it was asked its health,
+`0` when it did not.
+
 ### Logs
+
+An activity's output is never written to the logs, whatever the SDK logs it under.
 
 The SDK logs through the Service's logger. A line logged for a workflow or an
 activity — including through `workflow.GetLogger` and `activity.GetLogger` — is

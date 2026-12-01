@@ -6,6 +6,8 @@ import (
 
 	"github.com/mountaya/helix.go/errorstack"
 	"github.com/mountaya/helix.go/integration"
+
+	"github.com/getkin/kin-openapi/routers"
 )
 
 // DefaultMaxRequestBodyBytes is the request body limit a server applies when
@@ -51,9 +53,18 @@ type Config struct {
 	// Service.
 	Readiness func(req *http.Request) int `json:"-"`
 
+	// Status configures the status probe endpoint at:
+	//
+	//   GET /status
+	//
+	// It is off by default, and the path is then free for the application. Once
+	// enabled it answers as the other probes do, outside everything they are
+	// outside of. See integration.ConfigStatus.
+	Status integration.ConfigStatus `json:"status"`
+
 	// Middleware allows to wrap the built-in HTTP handler with a custom one, for
-	// adding a chain of middlewares. The probes, GET /health and GET /ready, are
-	// never wrapped by it.
+	// adding a chain of middlewares. The probes, GET /health, GET /ready and, when
+	// Status enables it, GET /status, are never wrapped by it.
 	//
 	// A request whose path names a route only once it is cleaned up, or once a
 	// trailing slash is dropped or added, never reaches it: it is answered with a
@@ -221,7 +232,8 @@ type ConfigOpenAPI struct {
 	Enabled bool `json:"enabled"`
 
 	// Descriptions lists the OpenAPI descriptions the API is validated against, each
-	// a path to a local file or a URL. At least one must be set when Enabled.
+	// a path to a local file or a URL. At least one must be set when Enabled, unless
+	// Router is.
 	//
 	// Several are merged into one document before the validation router is built,
 	// which is how an API served from one process but described by more than one
@@ -249,6 +261,16 @@ type ConfigOpenAPI struct {
 	//   []string{"./descriptions/public.yaml", "./descriptions/internal.yaml"}
 	//   []string{"http://domain.tld/openapi.yaml"}
 	Descriptions []string `json:"descriptions,omitempty"`
+
+	// Router is the router of descriptions already loaded, as NewOpenAPIRouter
+	// returns it, for a process that builds more than one server of the same
+	// descriptions: a test suite, above all. Loading descriptions that reference
+	// many files takes seconds, and servers sharing one router load them once. It
+	// is only read, so any number of servers may share it.
+	//
+	// It stands in place of Descriptions: setting both is refused, since a server
+	// validating against the one would be taken for validating against the other.
+	Router routers.Router `json:"-"`
 
 	// RefuseUndeclaredQuery refuses a request carrying a query parameter its
 	// operation does not declare, with a 400 entry at ["request", "query", name]
@@ -328,9 +350,16 @@ func (cfg *Config) sanitize() error {
 		})
 	}
 
-	if cfg.OpenAPI.Enabled && len(cfg.OpenAPI.Descriptions) == 0 {
+	if cfg.OpenAPI.Enabled && cfg.OpenAPI.Router == nil && len(cfg.OpenAPI.Descriptions) == 0 {
 		entries = append(entries, errorstack.Entry{
 			Message: "Must be set",
+			Path:    []any{"config", "openapi", "descriptions"},
+		})
+	}
+
+	if cfg.OpenAPI.Router != nil && len(cfg.OpenAPI.Descriptions) > 0 {
+		entries = append(entries, errorstack.Entry{
+			Message: "Must not be set when router is",
 			Path:    []any{"config", "openapi", "descriptions"},
 		})
 	}

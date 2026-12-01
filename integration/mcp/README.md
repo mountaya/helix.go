@@ -131,7 +131,7 @@ func run() error {
 entry span, so a response it writes itself is traced like any other. It is the
 seam through which credential headers can be moved into the request context;
 tool handlers then read them via `CallToolRequest.Extra.Header`. `GET /health`,
-`GET /ready`, and the protected resource metadata always bypass it.
+`GET /ready`, `GET /status`, and the protected resource metadata always bypass it.
 
 ```go
 err = mcp.New(ctx, svc, mcp.Config{
@@ -286,7 +286,7 @@ err = mcp.New(ctx, svc, mcp.Config{
   interface).
 - `Path` (`string`) — URL path for the MCP Streamable HTTP transport. Default:
   `"/mcp"`. Must be a clean path starting with `/` (no empty, `.` or `..`
-  segments), without braces or whitespace, and must not be `/health` or `/ready`. May be `"/"` to serve the transport at the host
+  segments), without braces or whitespace, and must not be `/health` or `/ready` (nor `/status` once `Status` enables it). May be `"/"` to serve the transport at the host
   root and nowhere else (other paths still answer `404`).
 - `ServerInfo` (`ServerInfo`) — `Name` and `Version` advertised to clients during
   initialization. Both **required**.
@@ -300,6 +300,8 @@ err = mcp.New(ctx, svc, mcp.Config{
 - `Readiness` (`func(*http.Request) int`) — Custom readiness probe handler for
   `GET /ready`. Should return `200` for ready, `5xx` for error. Default: the
   health of every integration registered with the `Service`.
+- `Status` (`integration.ConfigStatus`) — Serves the opt-in status probe,
+  `GET /status`. See [Status](#status--get-status). Default: not served.
 - `Stateful` (`bool`) — Keep server-side session state. Default: `false`
   (stateless). See [Stateless and stateful](#stateless-and-stateful).
 - `SessionTimeout` (`time.Duration`) — How long a stateful session may receive no
@@ -565,7 +567,7 @@ MCP: POST
 ## Health probes
 
 The `mcp` integration exposes two health probe endpoints following Kubernetes
-conventions. Both bypass `Config.OAuth`, `Config.Middleware` and
+conventions, and an opt-in status one. All bypass `Config.OAuth`, `Config.Middleware` and
 `Config.AllowedHosts`, so they are never blocked by authentication or other
 service-level checks. `Config.EdgeMiddleware` wraps them like every other
 response.
@@ -611,3 +613,30 @@ The probe is served to whoever asks, and the reason a dependency is unhealthy
 routinely names internal hosts, so which integration failed, and why, goes to the
 log and to the probe's span instead. Pass a custom `Readiness` function in the
 config to override this behavior.
+
+### Status — `GET /status`
+
+Off by default, and then a path like any other. Enable it with `Config.Status`:
+
+```go
+Status: integration.ConfigStatus{
+  Enabled: true,
+  Components: func(ctx context.Context) map[string]integration.Status {
+    return map[string]integration.Status{"orders": integration.StatusOperational}
+  },
+},
+```
+
+What the service says of itself to whoever asks, a status page or an uptime monitor
+typically. The answer is a `200` whatever it says, so a caller always reads the same
+body:
+
+```json
+{"data":null,"extensions":{"metadata":{"status":"operational","components":{"orders":{"status":"operational"}}}}}
+```
+
+Each status is `operational`, `degraded` or `outage`. The service's own is the worst of
+its readiness (an `outage` while `GET /ready` would refuse) and of its components'.
+Nothing is said of why, and no cache keeps the answer (`Cache-Control: no-store`).
+`Components` is called on every request, so one that costs anything is expected to hold
+its answer for a while.

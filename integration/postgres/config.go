@@ -66,6 +66,25 @@ type Config struct {
 	// process's local time zone.
 	TimeZone string `json:"time_zone"`
 
+	// StatementTimeout is the longest the server lets a statement of a connection
+	// run, its statement_timeout: past it the statement fails, and the connection
+	// goes back to the pool. It bounds what one statement can hold of a pool whose
+	// callers' contexts allow more, and is counted by the server to the millisecond.
+	//
+	// It is sent as the connection is opened, so a pooler between the two has to let
+	// the parameter through.
+	//
+	// Default: the server's statement_timeout, none unless one was set there.
+	StatementTimeout time.Duration `json:"statement_timeout"`
+
+	// LockTimeout is the longest the server lets a statement of a connection wait
+	// for a lock, its lock_timeout: past it the statement fails, without waiting
+	// for as long as whatever holds the lock keeps it. It is sent, and counted, as
+	// StatementTimeout is.
+	//
+	// Default: the server's lock_timeout, none unless one was set there.
+	LockTimeout time.Duration `json:"lock_timeout"`
+
 	// MaxConns is the maximum number of connections the pool holds.
 	//
 	// Default:
@@ -249,6 +268,8 @@ func (cfg *Config) sanitizePool() []errorstack.Entry {
 		{"max_conn_idle_time", cfg.MaxConnIdleTime},
 		{"health_check_period", cfg.HealthCheckPeriod},
 		{"connect_timeout", cfg.ConnectTimeout},
+		{"statement_timeout", cfg.StatementTimeout},
+		{"lock_timeout", cfg.LockTimeout},
 	}
 
 	for _, d := range durations {

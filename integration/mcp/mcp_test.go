@@ -52,7 +52,7 @@ func newTestMCP(t *testing.T, cfg Config) *mcp {
 	})
 	require.NoError(t, err)
 
-	m, err := newMCP(&cfg, inst, integration.HTTPProbes{Readiness: cfg.Readiness})
+	m, err := newMCP(&cfg, inst, integration.HTTPProbes{Readiness: cfg.Readiness, Status: cfg.Status})
 	require.NoError(t, err)
 
 	return m

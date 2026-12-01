@@ -93,11 +93,18 @@ func TestStopWithOpenStream(t *testing.T) {
 }
 
 // waitReachable waits for the server at base to answer its liveness probe.
+//
+// Its connections are its own, closed once each probe is answered. Left in the default
+// client's pool, one goes idle while the test's first request is dialing: the request
+// takes it, and the connection that was dialed is never used. The server's shutdown
+// waits five seconds for a connection it has read nothing from.
 func waitReachable(t *testing.T, base string) {
 	t.Helper()
 
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
 	require.Eventually(t, func() bool {
-		resp, err := http.Get(base + "/health")
+		resp, err := client.Get(base + "/health")
 		if err != nil {
 			return false
 		}

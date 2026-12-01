@@ -50,6 +50,8 @@ type ConfigClient struct {
 
 	// DataConverter customizes the serialization of workflow and activity
 	// arguments and results. Clients and workers of a namespace must agree on it.
+	// It also serializes the details of an error and the heartbeats of an activity,
+	// and leaves the message and the stack trace of an error as they are.
 	//
 	// It also encodes the Event header described at PropagateFullEvent, so that a
 	// payload codec configured here — encryption, compression — applies to the
@@ -78,6 +80,29 @@ type ConfigClient struct {
 	//
 	//   false
 	PropagateFullEvent bool `json:"propagate_full_event"`
+
+	// Optional marks the server as one the Service can run without, for a while. It
+	// changes two things:
+	//
+	//   - Connect does not fail when the server cannot be reached. The connection is
+	//     attached all the same, and the client dials the server again on the next
+	//     request; until it answers, every request fails as one to a server that is
+	//     down does. A server that answers and refuses the connection still fails
+	//     Connect, and so does a TLS handshake that fails: that is a configuration to
+	//     fix, not an outage to wait out.
+	//   - The connection's health does not gate the Service's readiness: its health
+	//     check answers at once, without a request, so a server that is down or hangs
+	//     leaves every replica ready. Whether it answers is reported on the
+	//     temporal.reachable gauge instead, which a background request keeps current.
+	//
+	// Set it for a service whose work does not all need the server, and that handles
+	// a request it fails itself. New ignores it: a worker has nothing to do without
+	// the server it polls.
+	//
+	// Default:
+	//
+	//   false
+	Optional bool `json:"optional"`
 
 	// TLS configures TLS to communicate with the Temporal server. When enabled and
 	// ServerName is empty, the host of Address is verified.

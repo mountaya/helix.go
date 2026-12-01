@@ -45,8 +45,8 @@ details on schema design, resolver implementation, and code generation.
 - `Address` (`string`) — HTTP address to listen on. Default: `":8080"`.
 - `Path` (`string`) — URL path of the GraphQL endpoint. It must start with `/`, be
   a clean path without wildcards, query, fragment or whitespace, and be neither
-  `/` nor one of the health probe paths (`/health`, `/ready`), which bypass
-  `Middleware`. Default: `"/graphql"`.
+  `/` nor one of the health probe paths (`/health`, `/ready`, and `/status` once
+  `Status` enables it), which bypass `Middleware`. Default: `"/graphql"`.
 - `Schema` (`graphql.ExecutableSchema`) — gqlgen executable schema to serve.
   **Required**.
 - `PublicEndpoint` (`bool`) — Marks a server reachable from outside the trust
@@ -87,9 +87,11 @@ details on schema design, resolver implementation, and code generation.
 - `Readiness` (`func(*http.Request) int`) — Custom readiness probe for
   `GET /ready`. Should return `200` for ready, `5xx` otherwise. Default:
   aggregates the health of every integration attached to the Service.
+- `Status` (`integration.ConfigStatus`) — Serves the opt-in status probe,
+  `GET /status`. See [Status](#status--get-status). Default: not served.
 - `Middleware` (`func(http.Handler) http.Handler`) — Wraps the built-in HTTP
   handler, for adding a middleware chain (authentication, CORS, rate limiting).
-  The `GET /health` and `GET /ready` endpoints bypass it, so they always respond
+  The probes (`GET /health`, `GET /ready`, `GET /status`) bypass it, so they always respond
   without authentication or other service-level checks.
 - `Configure` (`func(*handler.Server)`) — Called with gqlgen's server as the last
   step of `New`, for what `Config` does not expose: an extension of your own, a
@@ -356,7 +358,7 @@ return partial, nil
 ## Health probes
 
 The `graphql` integration exposes two health probe endpoints following Kubernetes
-conventions. Both bypass the `Middleware` configured in `Config`, so they are
+conventions, and an opt-in status one. All bypass the `Middleware` configured in `Config`, so they are
 never blocked by authentication or other service-level middleware.
 
 ### Liveness — `GET /health`
@@ -404,6 +406,33 @@ attached to the Service by `valkey.Connect`, and checked in its own right.
 
 Pass a custom `Readiness` function in the config to override this behavior. A
 status outside `100`–`999` is answered as `500`.
+
+### Status — `GET /status`
+
+Off by default, and then a path like any other. Enable it with `Config.Status`:
+
+```go
+Status: integration.ConfigStatus{
+  Enabled: true,
+  Components: func(ctx context.Context) map[string]integration.Status {
+    return map[string]integration.Status{"orders": integration.StatusOperational}
+  },
+},
+```
+
+What the service says of itself to whoever asks, a status page or an uptime monitor
+typically. The answer is a `200` whatever it says, so a caller always reads the same
+body:
+
+```json
+{"data":null,"extensions":{"metadata":{"status":"operational","components":{"orders":{"status":"operational"}}}}}
+```
+
+Each status is `operational`, `degraded` or `outage`. The service's own is the worst of
+its readiness (an `outage` while `GET /ready` would refuse) and of its components'.
+Nothing is said of why, and no cache keeps the answer (`Cache-Control: no-store`).
+`Components` is called on every request, so one that costs anything is expected to hold
+its answer for a while.
 
 ## Telemetry
 

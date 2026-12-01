@@ -3,6 +3,7 @@ package temporal
 import (
 	"context"
 
+	"github.com/mountaya/helix.go/errorstack"
 	"github.com/mountaya/helix.go/service"
 
 	"go.temporal.io/sdk/activity"
@@ -19,6 +20,31 @@ import (
 // signature against the handle's declared types at compile time.
 type Worker struct {
 	worker worker.Worker
+}
+
+// SetWorkflowCacheSize sets how many workflow executions the process keeps in memory
+// between their workflow tasks. A kept execution goes on where it was; one that is not
+// is rebuilt by replaying its history, which costs time and no action. What an
+// execution holds in memory is its own state and what the SDK keeps of its history, so
+// size it from what a workflow of the process holds and how many of them wait at once.
+//
+// The cache is the process's, shared by every worker in it: call SetWorkflowCacheSize
+// once, before New builds the first of them. It returns an error when size is below 1.
+//
+// Default:
+//
+//	10 000
+func SetWorkflowCacheSize(size int) error {
+	if size < 1 {
+		return errorstack.NewValidation(errorstack.Entry{
+			Message: "Must be at least 1",
+			Path:    []any{"size"},
+		})
+	}
+
+	worker.SetStickyWorkflowCacheSize(size)
+
+	return nil
 }
 
 // New creates a Temporal worker polling cfg.TaskQueue, along with the client it

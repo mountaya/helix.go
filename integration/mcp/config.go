@@ -133,6 +133,15 @@ type Config struct {
 	// Service.
 	Readiness func(req *http.Request) int `json:"-"`
 
+	// Status configures the status probe endpoint at:
+	//
+	//   GET /status
+	//
+	// It is off by default, and the path is then free for the application. Once
+	// enabled it answers as the other probes do, outside everything they are
+	// outside of. See integration.ConfigStatus.
+	Status integration.ConfigStatus `json:"status"`
+
 	// Stateful controls whether the MCP server keeps server-side session state.
 	// When false (the default), the server is stateless: the Mcp-Session-Id
 	// header is not read or set and a temporary session is used for each request,
@@ -500,7 +509,7 @@ func (cfg *Config) validatePath() []errorstack.Entry {
 		return []errorstack.Entry{{Message: `Must start with "/"`, Path: path}}
 	case !isLiteralPath(cfg.Path):
 		return []errorstack.Entry{{Message: "Must be a clean path without braces or whitespace", Path: path}}
-	case cfg.Path == integration.PathLiveness || cfg.Path == integration.PathReadiness:
+	case integration.HTTPProbes{Status: cfg.Status}.Serves(cfg.Path):
 		return []errorstack.Entry{{Message: "Must not be a health probe path", Path: path}}
 	}
 

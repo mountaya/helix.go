@@ -31,8 +31,9 @@ type mcp struct {
 	// since it registers the duration and size instruments.
 	http *integration.HTTPServer
 
-	// probes answer the liveness and readiness endpoints. They report on the
-	// Service, so readiness covers every integration attached to it.
+	// probes answer the liveness and readiness endpoints, and the status one when it
+	// is enabled. They report on the Service, so readiness covers every integration
+	// attached to it.
 	probes integration.HTTPProbes
 
 	// server is the MCP server every request and every session is served by. It
@@ -95,6 +96,7 @@ func New(ctx context.Context, svc *service.Service, cfg Config) error {
 	m, err := newMCP(&cfg, inst, integration.HTTPProbes{
 		CheckHealth: svc.CheckHealth,
 		Readiness:   cfg.Readiness,
+		Status:      cfg.Status,
 	})
 	if err != nil {
 		return err
@@ -187,8 +189,8 @@ func (m *mcp) buildServer() (server *mcpsdk.Server, err error) {
 	return server, nil
 }
 
-// buildMux builds the integration's HTTP serve mux: the health and readiness
-// probes, the MCP Streamable HTTP transport (GET + POST + DELETE), the
+// buildMux builds the integration's HTTP serve mux: the health, readiness and, when
+// enabled, status probes, the MCP Streamable HTTP transport (GET + POST + DELETE), the
 // method-not-allowed and not-found fallbacks, and, in OAuth Resource Server mode,
 // the public Protected Resource Metadata endpoint.
 func (m *mcp) buildMux() {
@@ -199,6 +201,10 @@ func (m *mcp) buildMux() {
 	m.mux = http.NewServeMux()
 	m.mux.HandleFunc("GET "+integration.PathLiveness, m.probes.HandleLiveness)
 	m.mux.HandleFunc("GET "+integration.PathReadiness, m.probes.HandleReadiness)
+	if m.probes.Status.Enabled {
+		m.mux.HandleFunc("GET "+integration.PathStatus, m.probes.HandleStatus)
+	}
+
 	m.mux.Handle("GET "+path, transport)
 	m.mux.Handle("POST "+path, transport)
 	m.mux.Handle("DELETE "+path, transport)

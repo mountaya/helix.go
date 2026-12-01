@@ -52,10 +52,9 @@ func (m *mcp) buildHandler() http.Handler {
 // clients fetch before authenticating, so it must remain reachable without
 // credentials even when the consumer's middleware enforces them.
 func (m *mcp) bypassesMiddleware(path string) bool {
-	switch path {
-	case integration.PathLiveness, integration.PathReadiness:
+	if m.probes.Serves(path) {
 		return true
-	default:
-		return m.metadataPath != "" && path == m.metadataPath
 	}
+
+	return m.metadataPath != "" && path == m.metadataPath
 }

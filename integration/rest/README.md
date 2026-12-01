@@ -42,6 +42,8 @@ underlying routing semantics.
 - `Readiness` (`func(*http.Request) int`) — Replaces the readiness probe's check
   of `GET /ready`, returning the status code to answer with. Default: checks the
   health of every integration attached to the `Service`.
+- `Status` (`integration.ConfigStatus`) — Serves the opt-in status probe,
+  `GET /status`. See [Status](#status--get-status). Default: not served.
 - `Middleware` (`func(http.Handler) http.Handler`) — Wraps the routes with the
   application's own middleware: authentication, rate limiting. It runs inside
   the request's span, so a response it writes itself is traced. It never wraps
@@ -88,8 +90,12 @@ underlying routing semantics.
 - `Enabled` (`bool`) — Enables request/response validation against the OpenAPI
   descriptions. Default: `false`.
 - `Descriptions` (`[]string`) — Paths to local files or URLs of the OpenAPI
-  descriptions to validate against. **Required** when enabled. Several are merged
-  into one document; see [OpenAPI validation](#openapi-validation).
+  descriptions to validate against. **Required** when enabled, unless `Router` is
+  set. Several are merged into one document; see
+  [OpenAPI validation](#openapi-validation).
+- `Router` (`routers.Router`) — Descriptions already loaded with
+  `NewOpenAPIRouter`, in place of `Descriptions`. Servers of one process, such as
+  those a test suite builds, share it rather than each loading the descriptions.
 - `RefuseUndeclaredQuery` (`bool`) — Refuses a query parameter the operation
   does not declare with a `400`. Default: `false`, where such a parameter is not
   looked at; see [OpenAPI validation](#openapi-validation).
@@ -719,7 +725,7 @@ rest.response.size: 48
 ## Health probes
 
 The `rest` integration exposes two health probe endpoints following Kubernetes
-conventions. Both bypass `EdgeMiddleware`, `Middleware`, `CrossOriginProtection`
+conventions, and an opt-in status one. All bypass `EdgeMiddleware`, `Middleware`, `CrossOriginProtection`
 and the OpenAPI validation, so they are never blocked by authentication or other
 service-level middleware.
 
@@ -766,3 +772,30 @@ The probe is answered to whoever asks, and the reason a dependency is unhealthy
 failed, and why, is written to the log and recorded on the probe's span instead.
 
 Pass a custom `Readiness` function in the config to override this behavior.
+
+### Status — `GET /status`
+
+Off by default, and then a path like any other. Enable it with `Config.Status`:
+
+```go
+Status: integration.ConfigStatus{
+  Enabled: true,
+  Components: func(ctx context.Context) map[string]integration.Status {
+    return map[string]integration.Status{"orders": integration.StatusOperational}
+  },
+},
+```
+
+What the service says of itself to whoever asks, a status page or an uptime monitor
+typically. The answer is a `200` whatever it says, so a caller always reads the same
+body:
+
+```json
+{"data":null,"extensions":{"metadata":{"status":"operational","components":{"orders":{"status":"operational"}}}}}
+```
+
+Each status is `operational`, `degraded` or `outage`. The service's own is the worst of
+its readiness (an `outage` while `GET /ready` would refuse) and of its components'.
+Nothing is said of why, and no cache keeps the answer (`Cache-Control: no-store`).
+`Components` is called on every request, so one that costs anything is expected to hold
+its answer for a while.

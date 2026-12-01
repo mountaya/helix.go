@@ -10,11 +10,14 @@ import (
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/mocks"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // newTestClient returns a Client over a mocked SDK client, encoding with the SDK's
@@ -167,6 +170,110 @@ func TestCreateSchedule_ScheduleChangedOutsideTheCodeIsUpdated(t *testing.T) {
 	require.NoError(t, c.createSchedule(t.Context(), request))
 }
 
+func TestCreateSchedule_UpdateAppliesTheWindowAndTheTimeout(t *testing.T) {
+	c, mockClient := newTestClient(t)
+	mockScheduleClient := mocks.NewScheduleClient(t)
+	mockHandle := mocks.NewScheduleHandle(t)
+
+	existing := describedAs(t, testScheduleOptions(t, c, ScheduleOptions{TaskQueue: "orders"}, orderInput{}))
+	request := testScheduleOptions(t, c, ScheduleOptions{
+		TaskQueue:                "orders",
+		CatchupWindow:            time.Minute,
+		WorkflowExecutionTimeout: time.Hour,
+	}, orderInput{})
+
+	var update *client.ScheduleUpdate
+	mockClient.On("ScheduleClient").Return(mockScheduleClient)
+	mockScheduleClient.On("GetHandle", mock.Anything, "process-order").Return(mockHandle)
+	mockHandle.On("Describe", mock.Anything).Return(existing, nil)
+	mockHandle.On("Update", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+		opts := args.Get(1).(client.ScheduleUpdateOptions)
+
+		var err error
+		update, err = opts.DoUpdate(client.ScheduleUpdateInput{Description: *existing})
+		require.NoError(t, err)
+	}).Return(nil)
+
+	require.NoError(t, c.createSchedule(t.Context(), request))
+
+	require.NotNil(t, update)
+	assert.Equal(t, time.Minute, update.Schedule.Policy.CatchupWindow)
+	assert.Equal(t, time.Hour, update.Schedule.Action.(*client.ScheduleWorkflowAction).WorkflowExecutionTimeout)
+}
+
+func TestDeleteSchedule(t *testing.T) {
+	testcases := map[string]struct {
+		err  error
+		want string
+	}{
+		"a schedule that exists":         {},
+		"one that does not is no error":  {err: serviceerror.NewNotFound("schedule not found")},
+		"any other failure is the error": {err: serviceerror.NewUnavailable("try again"), want: "try again"},
+	}
+
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			c, mockClient := newTestClient(t)
+			mockScheduleClient := mocks.NewScheduleClient(t)
+			mockHandle := mocks.NewScheduleHandle(t)
+
+			mockClient.On("ScheduleClient").Return(mockScheduleClient)
+			mockScheduleClient.On("GetHandle", mock.Anything, "nightly").Return(mockHandle)
+			mockHandle.On("Delete", mock.Anything).Return(tc.err)
+
+			err := c.DeleteSchedule(t.Context(), "nightly")
+			if tc.want == "" {
+				assert.NoError(t, err)
+				return
+			}
+
+			assert.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestDescribeTaskQueue(t *testing.T) {
+	polledAt := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+
+	t.Run("the pollers are described", func(t *testing.T) {
+		c, mockClient := newTestClient(t)
+		mockClient.On("DescribeTaskQueue", mock.Anything, "orders", enumspb.TASK_QUEUE_TYPE_ACTIVITY).Return(&workflowservice.DescribeTaskQueueResponse{
+			Pollers: []*taskqueuepb.PollerInfo{
+				{Identity: "1@worker-a@", LastAccessTime: timestamppb.New(polledAt)},
+				{Identity: "1@worker-b@"},
+			},
+		}, nil)
+
+		got, err := c.DescribeTaskQueue(t.Context(), "orders", enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+
+		require.NoError(t, err)
+		require.Len(t, got.Pollers, 2)
+		assert.Equal(t, TaskQueuePoller{Identity: "1@worker-a@", LastAccessTime: polledAt}, got.Pollers[0])
+		assert.Equal(t, "1@worker-b@", got.Pollers[1].Identity)
+	})
+
+	t.Run("a task queue nobody polls has no poller", func(t *testing.T) {
+		for _, err := range []error{nil, serviceerror.NewNotFound("no such task queue")} {
+			c, mockClient := newTestClient(t)
+			mockClient.On("DescribeTaskQueue", mock.Anything, "orders", enumspb.TASK_QUEUE_TYPE_WORKFLOW).Return(&workflowservice.DescribeTaskQueueResponse{}, err)
+
+			got, err := c.DescribeTaskQueue(t.Context(), "orders", enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+
+			require.NoError(t, err)
+			assert.Empty(t, got.Pollers)
+		}
+	})
+
+	t.Run("a failure is the error", func(t *testing.T) {
+		c, mockClient := newTestClient(t)
+		mockClient.On("DescribeTaskQueue", mock.Anything, "orders", enumspb.TASK_QUEUE_TYPE_WORKFLOW).Return(nil, serviceerror.NewUnavailable("try again"))
+
+		_, err := c.DescribeTaskQueue(t.Context(), "orders", enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+
+		assert.ErrorContains(t, err, "try again")
+	})
+}
+
 func TestCreateSchedule_ScheduleWithoutFingerprintIsUpdated(t *testing.T) {
 	c, mockClient := newTestClient(t)
 	mockScheduleClient := mocks.NewScheduleClient(t)
@@ -234,6 +341,30 @@ func TestScheduleOptions(t *testing.T) {
 		assert.Equal(t, "nightly", testScheduleOptions(t, c, ScheduleOptions{ID: "nightly"}, orderInput{}).ID)
 	})
 
+	t.Run("the catch-up window and the execution timeout are the schedule's", func(t *testing.T) {
+		request := testScheduleOptions(t, c, ScheduleOptions{
+			TaskQueue:                "orders",
+			CatchupWindow:            10 * time.Minute,
+			WorkflowExecutionTimeout: time.Hour,
+		}, orderInput{})
+
+		assert.Equal(t, 10*time.Minute, request.CatchupWindow)
+		assert.Equal(t, time.Hour, request.Action.(*client.ScheduleWorkflowAction).WorkflowExecutionTimeout)
+	})
+
+	t.Run("a window the server refuses and a negative timeout are refused", func(t *testing.T) {
+		for _, window := range []time.Duration{-time.Second, time.Second, 10*time.Second - 1} {
+			_, err := c.scheduleOptions("process-order", ScheduleOptions{CatchupWindow: window}, orderInput{})
+			assert.ErrorContains(t, err, "Must be 0 or at least 10 seconds", window)
+		}
+
+		_, err := c.scheduleOptions("process-order", ScheduleOptions{CatchupWindow: 10 * time.Second}, orderInput{})
+		assert.NoError(t, err)
+
+		_, err = c.scheduleOptions("process-order", ScheduleOptions{WorkflowExecutionTimeout: -1}, orderInput{})
+		assert.ErrorContains(t, err, "Must not be negative")
+	})
+
 	t.Run("the fingerprint changes with every part of the request", func(t *testing.T) {
 		fingerprint := func(opts ScheduleOptions, input orderInput) any {
 			action := testScheduleOptions(t, c, opts, input).Action.(*client.ScheduleWorkflowAction)
@@ -250,6 +381,17 @@ func TestScheduleOptions(t *testing.T) {
 			TaskQueue:       "orders",
 			CronExpressions: base.CronExpressions,
 			OverlapPolicy:   enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+		}, orderInput{}))
+
+		assert.NotEqual(t, baseline, fingerprint(ScheduleOptions{
+			TaskQueue:       "orders",
+			CronExpressions: base.CronExpressions,
+			CatchupWindow:   time.Minute,
+		}, orderInput{}))
+		assert.NotEqual(t, baseline, fingerprint(ScheduleOptions{
+			TaskQueue:                "orders",
+			CronExpressions:          base.CronExpressions,
+			WorkflowExecutionTimeout: time.Minute,
 		}, orderInput{}))
 
 		// Unspecified is the server's skip: the two are the same request.
@@ -271,7 +413,10 @@ func TestScheduleOptions(t *testing.T) {
 	// differently or not at all: a duration, a map, characters v1 escapes for
 	// HTML, and a nil slice.
 	t.Run("the fingerprint is the one earlier releases recorded", func(t *testing.T) {
-		got, err := scheduleFingerprint("process-order", "orders", []string{"0 1 * * *"}, enumspb.SCHEDULE_OVERLAP_POLICY_SKIP, map[string]any{
+		got, err := scheduleFingerprint("process-order", ScheduleOptions{
+			TaskQueue:       "orders",
+			CronExpressions: []string{"0 1 * * *"},
+		}, enumspb.SCHEDULE_OVERLAP_POLICY_SKIP, map[string]any{
 			"order_id": "o1",
 			"timeout":  30 * time.Second,
 			"note":     "<b>&</b>",
@@ -336,6 +481,36 @@ func TestSchedulesMatch(t *testing.T) {
 			name:     "different task queue",
 			existing: client.Schedule{Action: action("my-workflow", "queue-a")},
 			opts:     client.ScheduleOptions{Action: action("my-workflow", "queue-b")},
+			want:     false,
+		},
+		{
+			name: "a window the request does not set is the server's to default",
+			existing: client.Schedule{
+				Action: action("my-workflow", "my-queue"),
+				Policy: &client.SchedulePolicies{CatchupWindow: 365 * 24 * time.Hour},
+			},
+			opts: client.ScheduleOptions{Action: action("my-workflow", "my-queue")},
+			want: true,
+		},
+		{
+			name: "different catch-up window",
+			existing: client.Schedule{
+				Action: action("my-workflow", "my-queue"),
+				Policy: &client.SchedulePolicies{CatchupWindow: time.Hour},
+			},
+			opts: client.ScheduleOptions{Action: action("my-workflow", "my-queue"), CatchupWindow: time.Minute},
+			want: false,
+		},
+		{
+			name:     "a window set against no policy",
+			existing: client.Schedule{Action: action("my-workflow", "my-queue")},
+			opts:     client.ScheduleOptions{Action: action("my-workflow", "my-queue"), CatchupWindow: time.Minute},
+			want:     false,
+		},
+		{
+			name:     "different execution timeout",
+			existing: client.Schedule{Action: &client.ScheduleWorkflowAction{Workflow: "my-workflow", TaskQueue: "my-queue", WorkflowExecutionTimeout: time.Hour}},
+			opts:     client.ScheduleOptions{Action: action("my-workflow", "my-queue")},
 			want:     false,
 		},
 		{
@@ -557,6 +732,24 @@ func TestClient_WorkflowOperations(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.True(t, result.Charged)
+	})
+
+	t.Run("UpdateWorkflow names the update it is told to", func(t *testing.T) {
+		c, mockClient := newTestClient(t)
+		mockHandle := mocks.NewWorkflowUpdateHandle(t)
+
+		mockClient.On("UpdateWorkflow", mock.Anything, client.UpdateWorkflowOptions{
+			WorkflowID:   "order-1",
+			UpdateID:     "amendment-1",
+			UpdateName:   "amend-order",
+			Args:         []any{orderInput{OrderID: "o1"}},
+			WaitForStage: client.WorkflowUpdateStageCompleted,
+		}).Return(mockHandle, nil)
+		mockHandle.On("Get", mock.Anything, mock.Anything).Return(nil)
+
+		_, err := c.UpdateWorkflow(t.Context(), testUpdate, "order-1", "", orderInput{OrderID: "o1"}, WithUpdateID("amendment-1"))
+
+		require.NoError(t, err)
 	})
 
 	t.Run("CancelWorkflow", func(t *testing.T) {

@@ -1,8 +1,22 @@
 package temporal
 
 import (
+	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/workflow"
 )
+
+// UpdateOption configures one update Client.UpdateWorkflow sends.
+type UpdateOption func(*client.UpdateWorkflowOptions)
+
+// WithUpdateID names the update id, which is unique within a workflow run: one sent
+// again under an id the run has accepted an update under is not handled a second
+// time, and is answered with the outcome of the first. An empty id, which is the
+// default, has the server draw one, so that every update sent is a new one.
+func WithUpdateID(id string) UpdateOption {
+	return func(opts *client.UpdateWorkflowOptions) {
+		opts.UpdateID = id
+	}
+}
 
 // Update is the type-safe handle for a Temporal update: a request a client sends
 // to a running workflow that may change its state, and that the client waits on

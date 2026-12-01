@@ -3,6 +3,7 @@ package temporal
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/mountaya/helix.go/service"
 
@@ -41,11 +42,20 @@ func newClient(c client.Client, cfg *ConfigClient) *Client {
 // The connection is attached to svc from inside, which owns it from there. The
 // Client handed back can start and signal workflows; it carries no lifecycle
 // methods, so the connection it uses cannot be closed through it.
+//
+// The server is dialed and its health checked before Connect returns, so one that
+// cannot be reached fails it with a SERVICE_UNAVAILABLE error, unless
+// ConfigClient.Optional is set and nothing refused the connection: it is then
+// attached anyway, and a warning is logged.
 func Connect(ctx context.Context, svc *service.Service, cfg ConfigClient) (*Client, error) {
 
 	// No need to continue if ConfigClient is not valid.
 	if err := cfg.sanitize(); err != nil {
 		return nil, err
+	}
+
+	if cfg.Optional {
+		return connectOptional(ctx, svc, &cfg)
 	}
 
 	c, err := dial(ctx, svc, &cfg, cfg.name(), "config")
@@ -163,21 +173,30 @@ func (c *Client) QueryWorkflow[Input, Result any](
 //
 // An update the workflow's validator rejects returns that rejection as the error,
 // and is not recorded in the workflow's history.
+//
+// WithUpdateID names the update, so one sent again after its answer was lost is
+// answered with the first one's outcome rather than handled a second time.
 func (c *Client) UpdateWorkflow[Input, Result any](
 	ctx context.Context,
 	u Update[Input, Result],
 	workflowID, runID string,
 	input Input,
+	opts ...UpdateOption,
 ) (Result, error) {
 	var result Result
 
-	handle, err := c.client.UpdateWorkflow(ctx, client.UpdateWorkflowOptions{
+	options := client.UpdateWorkflowOptions{
 		WorkflowID:   workflowID,
 		RunID:        runID,
 		UpdateName:   u.name,
 		Args:         []any{input},
 		WaitForStage: client.WorkflowUpdateStageCompleted,
-	})
+	}
+	for _, opt := range opts {
+		opt(&options)
+	}
+
+	handle, err := c.client.UpdateWorkflow(ctx, options)
 	if err != nil {
 		return result, err
 	}
@@ -204,6 +223,13 @@ func (c *Client) TerminateWorkflow(ctx context.Context, workflowID, runID, reaso
 // empty runID targets the latest run for workflowID.
 func (c *Client) DescribeWorkflow(ctx context.Context, workflowID, runID string) (*client.WorkflowExecutionDescription, error) {
 	return c.client.DescribeWorkflow(ctx, workflowID, runID)
+}
+
+// DataConverter returns the converter the client encodes with: the one configured,
+// or the SDK's default. It decodes what the SDK hands back encoded, such as the memo
+// of a workflow DescribeWorkflow describes.
+func (c *Client) DataConverter() converter.DataConverter {
+	return c.converter
 }
 
 // WorkflowResultIfClosed retrieves a workflow run's result by workflowID (runID
@@ -287,4 +313,46 @@ func closedStatus(status enumspb.WorkflowExecutionStatus) bool {
 	default:
 		return false
 	}
+}
+
+// TaskQueuePoller is a worker that polls a task queue.
+type TaskQueuePoller struct {
+
+	// Identity is the identity the worker polls under.
+	Identity string
+
+	// LastAccessTime is when the worker last polled the task queue. A worker long-polls,
+	// so an idle one polls about once a minute.
+	LastAccessTime time.Time
+}
+
+// TaskQueueDescription is what the server knows of a task queue.
+type TaskQueueDescription struct {
+
+	// Pollers are the workers that polled the task queue in the last few minutes.
+	Pollers []TaskQueuePoller
+}
+
+// DescribeTaskQueue describes the workers polling taskQueue for the tasks of kind,
+// workflow or activity ones. A task queue nobody polls is described with no poller:
+// the server creates a task queue when it is first used, so it has no name to refuse.
+func (c *Client) DescribeTaskQueue(ctx context.Context, taskQueue string, kind enumspb.TaskQueueType) (*TaskQueueDescription, error) {
+	described, err := c.client.DescribeTaskQueue(ctx, taskQueue, kind)
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		return &TaskQueueDescription{}, nil
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	description := &TaskQueueDescription{}
+	for _, poller := range described.GetPollers() {
+		description.Pollers = append(description.Pollers, TaskQueuePoller{
+			Identity:       poller.GetIdentity(),
+			LastAccessTime: poller.GetLastAccessTime().AsTime(),
+		})
+	}
+
+	return description, nil
 }

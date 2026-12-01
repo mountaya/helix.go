@@ -382,7 +382,7 @@ func TestConfig_Sanitize_Paths(t *testing.T) {
 
 	for _, tc := range testcases {
 		t.Run(tc.path, func(t *testing.T) {
-			assert.Equal(t, tc.want, checkPath(tc.path))
+			assert.Equal(t, tc.want, (&Config{}).checkPath(tc.path))
 
 			cfg := Config{Schema: testSchema(nil), Path: tc.path}
 			err := cfg.sanitize()
@@ -397,6 +397,17 @@ func TestConfig_Sanitize_Paths(t *testing.T) {
 			}), err)
 		})
 	}
+
+	t.Run("the status path is refused once the probe is enabled", func(t *testing.T) {
+		off := Config{Schema: testSchema(nil), Path: integration.PathStatus}
+		assert.NoError(t, off.sanitize())
+
+		on := Config{Schema: testSchema(nil), Path: integration.PathStatus, Status: integration.ConfigStatus{Enabled: true}}
+		assert.Equal(t, errorstack.NewValidation(errorstack.Entry{
+			Message: probe,
+			Path:    []any{"config", "path"},
+		}), on.sanitize())
+	})
 
 	t.Run("GraphiQL follows the same rules", func(t *testing.T) {
 		cfg := Config{Schema: testSchema(nil), GraphiQL: ConfigGraphiQL{Enabled: true, Path: integration.PathReadiness}}

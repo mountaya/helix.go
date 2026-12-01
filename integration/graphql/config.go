@@ -230,6 +230,15 @@ type Config struct {
 	// Defaults to aggregating the status of all attached dependencies.
 	Readiness func(req *http.Request) int `json:"-"`
 
+	// Status configures the status probe endpoint at:
+	//
+	//   GET /status
+	//
+	// It is off by default, and the path is then free for the application. Once
+	// enabled it answers as the other probes do, outside everything they are
+	// outside of. See integration.ConfigStatus.
+	Status integration.ConfigStatus `json:"status"`
+
 	// Middleware allows to wrap the built-in HTTP handler with a custom one, for
 	// adding a chain of middlewares. The health probes bypass it.
 	Middleware func(next http.Handler) http.Handler `json:"-"`
@@ -335,7 +344,7 @@ func (cfg *Config) sanitize() error {
 
 	// A path the serve mux cannot parse makes it panic when New registers it, and
 	// one shared with a probe would put the GraphQL endpoint outside Middleware.
-	if msg := checkPath(cfg.Path); msg != "" {
+	if msg := cfg.checkPath(cfg.Path); msg != "" {
 		entries = append(entries, errorstack.Entry{
 			Message: msg,
 			Path:    []any{"config", "path"},
@@ -347,7 +356,7 @@ func (cfg *Config) sanitize() error {
 			cfg.GraphiQL.Path = "/graphiql"
 		}
 
-		msg := checkPath(cfg.GraphiQL.Path)
+		msg := cfg.checkPath(cfg.GraphiQL.Path)
 		if msg == "" && cfg.GraphiQL.Path == cfg.Path {
 			msg = "Must differ from path"
 		}
@@ -442,7 +451,7 @@ func defaultPositive[T ~int | ~int64](v *T, def T, at ...any) []errorstack.Entry
 
 // checkPath returns what is wrong with p as the path of an endpoint this
 // integration serves, or the empty string when nothing is.
-func checkPath(p string) string {
+func (cfg *Config) checkPath(p string) string {
 	switch {
 	case !strings.HasPrefix(p, "/"):
 		return `Must start with "/"`
@@ -450,7 +459,7 @@ func checkPath(p string) string {
 		return `Must not be "/"`
 	case path.Clean(p) != p, strings.ContainsAny(p, "{}?#"), strings.ContainsFunc(p, unicode.IsSpace):
 		return "Must be a clean path, without wildcards, query, fragment or whitespace"
-	case p == integration.PathLiveness, p == integration.PathReadiness:
+	case integration.HTTPProbes{Status: cfg.Status}.Serves(p):
 		return "Must not be a health probe path"
 	}
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/mountaya/helix.go/integration"
@@ -49,10 +50,18 @@ func buildAddress(cfg *Config) string {
 		query.Set("application_name", cfg.ApplicationName)
 	}
 
-	// A run-time parameter of every connection, the dedicated one of a Listener
+	// The run-time parameters of every connection, the dedicated one of a Listener
 	// included, which copies the pool's connection configuration.
 	if cfg.TimeZone != "" {
 		query.Set("timezone", cfg.TimeZone)
+	}
+
+	if cfg.StatementTimeout > 0 {
+		query.Set("statement_timeout", milliseconds(cfg.StatementTimeout))
+	}
+
+	if cfg.LockTimeout > 0 {
+		query.Set("lock_timeout", milliseconds(cfg.LockTimeout))
 	}
 
 	address := &url.URL{
@@ -64,6 +73,12 @@ func buildAddress(cfg *Config) string {
 	}
 
 	return address.String()
+}
+
+// milliseconds is d as the server takes a duration with no unit, in milliseconds. It
+// is never 0, which asks the server for no limit at all: a duration under one is one.
+func milliseconds(d time.Duration) string {
+	return strconv.FormatInt(max(d.Milliseconds(), 1), 10)
 }
 
 // poolConfig builds the driver's pool configuration from the Config, which must

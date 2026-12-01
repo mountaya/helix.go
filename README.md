@@ -329,7 +329,10 @@ so that it cannot turn a clean shutdown into a non-zero exit code.
 
 Every HTTP server integration answers `GET /health` (liveness: the process is
 serving) and `GET /ready` (readiness: every server and dependency attached to the
-`Service` is healthy). Concurrent readiness probes share one check.
+`Service` is healthy). Concurrent readiness probes share one check. Each may also
+answer `GET /status`, off by default (`integration.ConfigStatus`): what the service
+says of itself to a status page or an uptime monitor, in one body every integration
+writes alike.
 
 A failing readiness probe answers a generic `503` envelope:
 

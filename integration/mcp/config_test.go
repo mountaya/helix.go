@@ -297,6 +297,17 @@ func TestConfig_Sanitize_Defaults(t *testing.T) {
 	assert.Equal(t, DefaultSessionTimeout, stateful.SessionTimeout)
 }
 
+func TestConfig_Sanitize_StatusPath(t *testing.T) {
+	cfg := validConfig()
+	cfg.Path = integration.PathStatus
+	assert.NoError(t, cfg.sanitize(), "the path is free until the probe is enabled")
+
+	cfg = validConfig()
+	cfg.Path = integration.PathStatus
+	cfg.Status.Enabled = true
+	assert.ErrorContains(t, cfg.sanitize(), "Must not be a health probe path")
+}
+
 func TestConfig_Sanitize_Path(t *testing.T) {
 	testcases := []struct {
 		path    string

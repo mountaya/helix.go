@@ -259,6 +259,65 @@ func TestNew_RefusesAnInvalidOpenAPIDescription(t *testing.T) {
 	assert.Equal(t, errorstack.CodeValidationFailed, entries[0].Extensions["code"])
 }
 
+// Servers handed one loaded router validate against it, each on its own: none loads
+// the descriptions again, and what one registers is not the other's.
+func TestNew_SharesALoadedOpenAPIRouter(t *testing.T) {
+	router, err := NewOpenAPIRouter(t.Context(), "./testdata/openapi.path.yaml")
+	require.NoError(t, err)
+
+	build := func(refuseUndeclaredQuery bool) http.Handler {
+		api, _ := newTestREST(t, Config{
+			OpenAPI: ConfigOpenAPI{
+				Enabled:               true,
+				Router:                router,
+				RefuseUndeclaredQuery: refuseUndeclaredQuery,
+			},
+		})
+		api.GET("/files/:name", func(rw http.ResponseWriter, req *http.Request) {
+			NewResponseSuccess[NoMetadata, map[string]string](req).SetData(map[string]string{}).Write(rw)
+		})
+
+		return api.Handler()
+	}
+
+	status := func(handler http.Handler, target string) int {
+		return serve(handler, http.MethodGet, target, nil).Code
+	}
+
+	strict, lenient := build(true), build(false)
+
+	for name, handler := range map[string]http.Handler{"strict": strict, "lenient": lenient} {
+		assert.Equal(t, http.StatusOK, status(handler, "/files/Report"), name)
+		assert.Equal(t, http.StatusBadRequest, status(handler, "/files/Report%21"), name)
+	}
+
+	assert.Equal(t, http.StatusBadRequest, status(strict, "/files/Report?page=2"))
+	assert.Equal(t, http.StatusOK, status(lenient, "/files/Report?page=2"))
+}
+
+// New refuses a loaded router beside descriptions: it would validate against one of
+// the two, and look as though it validated against the other.
+func TestNew_RefusesALoadedRouterBesideDescriptions(t *testing.T) {
+	router, err := NewOpenAPIRouter(t.Context(), "./testdata/openapi.path.yaml")
+	require.NoError(t, err)
+
+	svc, _ := servicetest.New(t)
+	_, err = New(t.Context(), svc, Config{
+		Address: "127.0.0.1:0",
+		OpenAPI: ConfigOpenAPI{
+			Enabled:      true,
+			Router:       router,
+			Descriptions: []string{"./testdata/openapi.yaml"},
+		},
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, errorstack.NewValidation(errorstack.Entry{
+		Message: "Must not be set when router is",
+		Path:    []any{"config", "openapi", "descriptions"},
+	}).Error(), err.Error())
+}
+
 // validateAgainst validates one request, and the response answered to it, against
 // the operation router finds for the request: the two checks the validation
 // middleware makes, with the options it makes them with. A request with no body

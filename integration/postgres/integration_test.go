@@ -8,6 +8,8 @@ import (
 	"github.com/mountaya/helix.go/errorstack"
 	"github.com/mountaya/helix.go/service/servicetest"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -131,4 +133,63 @@ func TestConnect_TimeZone(t *testing.T) {
 		assert.Equal(t, time.Local, scanned.Location())
 		assert.True(t, scanned.Equal(instant))
 	})
+}
+
+// TestConnect_Timeouts pins Config.StatementTimeout and Config.LockTimeout against a
+// real server: a statement that runs past the one, or waits for a lock past the
+// other, is ended by the server well before its context would, and its connection,
+// the only one of the pool, serves the next statement.
+func TestConnect_Timeouts(t *testing.T) {
+	cfg := testDatabase(t)
+
+	holderService, _ := servicetest.New(t)
+	holder, err := Connect(t.Context(), holderService, cfg)
+	require.NoError(t, err)
+
+	_, err = holder.Exec(t.Context(), "CREATE TABLE held (id int PRIMARY KEY)")
+	require.NoError(t, err)
+	_, err = holder.Exec(t.Context(), "INSERT INTO held VALUES (1)")
+	require.NoError(t, err)
+
+	cfg.MaxConns = 1
+	cfg.StatementTimeout = 500 * time.Millisecond
+	cfg.LockTimeout = 200 * time.Millisecond
+
+	svc, _ := servicetest.New(t)
+	db, err := Connect(t.Context(), svc, cfg)
+	require.NoError(t, err)
+
+	code := func(err error) string {
+		var answered *pgconn.PgError
+		require.ErrorAs(t, err, &answered)
+
+		return answered.Code
+	}
+
+	t.Run("a statement that runs too long", func(t *testing.T) {
+		started := time.Now()
+		_, err := db.Exec(t.Context(), "SELECT pg_sleep(30)")
+
+		assert.Equal(t, "57014", code(err))
+		assert.Less(t, time.Since(started), 10*time.Second)
+	})
+
+	t.Run("a statement that waits for a lock too long", func(t *testing.T) {
+		tx, err := holder.BeginTx(t.Context(), pgx.TxOptions{})
+		require.NoError(t, err)
+		defer func() { _ = tx.Rollback(context.WithoutCancel(t.Context())) }()
+
+		_, err = tx.Exec(t.Context(), "UPDATE held SET id = 1 WHERE id = 1")
+		require.NoError(t, err)
+
+		started := time.Now()
+		_, err = db.Exec(t.Context(), "UPDATE held SET id = 1 WHERE id = 1")
+
+		assert.Equal(t, "55P03", code(err))
+		assert.Less(t, time.Since(started), 10*time.Second)
+	})
+
+	var one int
+	require.NoError(t, db.QueryRow(t.Context(), "SELECT 1").Scan(&one))
+	assert.Equal(t, 1, one)
 }

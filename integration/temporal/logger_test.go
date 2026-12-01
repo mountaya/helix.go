@@ -67,6 +67,11 @@ func TestCustomLogger_Parse(t *testing.T) {
 			want:    []log.Field{log.Any("123", "value")},
 		},
 		{
+			name:    "an activity's output is never written",
+			keyvals: []any{"ActivityType", "ship", "Result", []byte("secret"), "Attempt", 2},
+			want:    []log.Field{log.Any("ActivityType", "ship"), log.Any("Attempt", 2)},
+		},
+		{
 			name:    "nothing gives no fields",
 			keyvals: nil,
 			want:    nil,

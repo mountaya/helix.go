@@ -45,6 +45,10 @@ $ go get github.com/mountaya/helix.go/integration/postgres
   in that location: the instant is unchanged, only its zone. A name other than
   `"UTC"` needs the time zone database on the host, or `time/tzdata` imported.
   Default: the server's `TimeZone`, and scans in the process's local zone.
+- `StatementTimeout` (`time.Duration`) — The longest the server lets a statement run
+  (`statement_timeout`); past it the statement fails. Default: the server's.
+- `LockTimeout` (`time.Duration`) — The longest the server lets a statement wait for
+  a lock (`lock_timeout`); past it the statement fails. Default: the server's.
 - `MaxConns` (`int32`) — Maximum number of connections in the pool. Default:
   `max(4, runtime.NumCPU())`.
 - `MinConns` (`int32`) — Connections the pool keeps open even when idle. Must not

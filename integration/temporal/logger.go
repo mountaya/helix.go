@@ -24,8 +24,15 @@ var (
 // application logs can be mistaken for it.
 type spanContextKey struct{}
 
+// resultKey is the key the SDK logs an activity's output under, on the line it writes
+// for an activity that completed after its timeout.
+const resultKey = "Result"
+
 // customLogger implements Temporal's log.Logger, writing through the Service's
 // logger.
+//
+// An activity's output is never written: it is whatever the application returned, and
+// Temporal's history is where it belongs.
 //
 // It holds the logger rather than a context. Temporal's logging interface has no
 // context parameter, and a context captured once — when the client was built —
@@ -74,6 +81,10 @@ func (l *customLogger) parse(keyvals []any) (oteltrace.SpanContext, []log.Field)
 				sc = v
 			}
 		case string:
+			if key == resultKey {
+				continue
+			}
+
 			fields = append(fields, log.Any(key, keyvals[i+1]))
 		default:
 			fields = append(fields, log.Any(fmt.Sprintf("%v", key), keyvals[i+1]))

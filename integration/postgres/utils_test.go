@@ -72,6 +72,29 @@ func TestBuildAddress(t *testing.T) {
 			expected: "postgres://helix:s3cret@127.0.0.1:5432/app?sslmode=disable&timezone=Europe%2FParis",
 		},
 		{
+			name: "timeouts are run-time parameters, in milliseconds",
+			config: Config{
+				Address:          "127.0.0.1:5432",
+				Database:         "app",
+				User:             "helix",
+				Password:         "s3cret",
+				StatementTimeout: 10 * time.Second,
+				LockTimeout:      1500 * time.Millisecond,
+			},
+			expected: "postgres://helix:s3cret@127.0.0.1:5432/app?lock_timeout=1500&sslmode=disable&statement_timeout=10000",
+		},
+		{
+			name: "a timeout under a millisecond is one, never none",
+			config: Config{
+				Address:          "127.0.0.1:5432",
+				Database:         "app",
+				User:             "helix",
+				Password:         "s3cret",
+				StatementTimeout: time.Microsecond,
+			},
+			expected: "postgres://helix:s3cret@127.0.0.1:5432/app?sslmode=disable&statement_timeout=1",
+		},
+		{
 			name: "number sign in password is escaped",
 			config: Config{
 				Address:  "127.0.0.1:5432",

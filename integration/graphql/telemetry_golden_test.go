@@ -31,11 +31,19 @@ func freePort(t *testing.T) string {
 
 // waitReachable waits until the server listening on addr answers its liveness
 // probe.
+//
+// Its connections are its own, closed once each probe is answered. Left in the default
+// client's pool, one goes idle while the test's first request is dialing: the request
+// takes it, and the connection that was dialed is never used. The server's shutdown
+// waits five seconds for a connection it has read nothing from, which is as long as a
+// test gives it to stop.
 func waitReachable(t *testing.T, addr string) {
 	t.Helper()
 
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+
 	require.Eventually(t, func() bool {
-		resp, err := http.Get("http://" + addr + "/health")
+		resp, err := client.Get("http://" + addr + "/health")
 		if err != nil {
 			return false
 		}

@@ -46,7 +46,7 @@ type REST interface {
 // Registering a route twice, a malformed path, a nil handler, or a method other
 // than the seven this interface names panics: an invalid route is a programming
 // error, found the first time the program starts. The probes already hold
-// GET /health and GET /ready.
+// GET /health and GET /ready, and GET /status when Config.Status enables it.
 type Router interface {
 
 	// GET registers handler for GET requests to path.
@@ -107,8 +107,9 @@ type rest struct {
 	// request, since it registers the duration and size instruments.
 	http *integration.HTTPServer
 
-	// probes answer the liveness and readiness endpoints. They report on the
-	// Service, so readiness covers every integration attached to it.
+	// probes answer the liveness and readiness endpoints, and the status one when it
+	// is enabled. They report on the Service, so readiness covers every integration
+	// attached to it.
 	probes integration.HTTPProbes
 
 	// bun is the underlying router. This package has been designed to easily
@@ -177,12 +178,16 @@ func New(ctx context.Context, svc *service.Service, cfg Config) (REST, error) {
 		probes: integration.HTTPProbes{
 			CheckHealth: svc.CheckHealth,
 			Readiness:   cfg.Readiness,
+			Status:      cfg.Status,
 		},
 	}
 
 	// Only try to build the OpenAPI router if enabled in Config. It is built before
 	// any route is registered: each route's validation matches against it.
-	if cfg.OpenAPI.Enabled {
+	switch {
+	case cfg.OpenAPI.Enabled && cfg.OpenAPI.Router != nil:
+		r.oapirouter = cfg.OpenAPI.Router
+	case cfg.OpenAPI.Enabled:
 		r.oapirouter, err = NewOpenAPIRouter(ctx, cfg.OpenAPI.Descriptions...)
 		if err != nil {
 			return nil, errorstack.NewValidation(errorstack.Nest(err, "config", "openapi", "descriptions")...)
@@ -264,7 +269,7 @@ func (r *rest) buildHandler() http.Handler {
 	}
 
 	return r.http.Middleware(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-		if req.URL.Path == integration.PathLiveness || req.URL.Path == integration.PathReadiness {
+		if r.probes.Serves(req.URL.Path) {
 			r.bun.ServeHTTP(rw, req)
 			return
 		}
@@ -288,6 +293,9 @@ func (r *rest) buildRouter() {
 
 	r.probe(integration.PathLiveness, r.probes.HandleLiveness)
 	r.probe(integration.PathReadiness, r.probes.HandleReadiness)
+	if r.probes.Status.Enabled {
+		r.probe(integration.PathStatus, r.probes.HandleStatus)
+	}
 
 	r.routes = routes{r: r, group: &r.bun.Group}
 }

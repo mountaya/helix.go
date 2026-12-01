@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 
 	"github.com/mountaya/helix.go/errorstack"
@@ -124,6 +125,139 @@ func TestHTTPProbes_Readiness(t *testing.T) {
 			if tc.body != "" {
 				assert.JSONEq(t, tc.body, rw.Body.String())
 			}
+		})
+	}
+}
+
+// golden returns the body every server integration answers a probe with, byte for byte.
+// The integrations' own tests read the same files.
+func golden(t *testing.T, name string) string {
+	t.Helper()
+
+	b, err := os.ReadFile("testdata/" + name + ".golden")
+	require.NoError(t, err)
+
+	return string(b)
+}
+
+func TestHTTPProbes_Serves(t *testing.T) {
+	var off HTTPProbes
+	on := HTTPProbes{Status: ConfigStatus{Enabled: true}}
+
+	for _, path := range []string{PathLiveness, PathReadiness} {
+		assert.True(t, off.Serves(path), path)
+		assert.True(t, on.Serves(path), path)
+	}
+
+	// The status path is the application's own until the probe is enabled.
+	assert.False(t, off.Serves(PathStatus))
+	assert.True(t, on.Serves(PathStatus))
+
+	for _, path := range []string{"/", "/status/", "/Status", "/orders"} {
+		assert.False(t, on.Serves(path), path)
+	}
+}
+
+func TestHTTPProbes_Bodies(t *testing.T) {
+	probes := HTTPProbes{Status: ConfigStatus{Enabled: true}}
+	unready := HTTPProbes{CheckHealth: func(context.Context) error { return errors.New("down") }}
+
+	testcases := map[string]struct {
+		handle http.HandlerFunc
+		status int
+		golden string
+	}{
+		"liveness":  {handle: probes.HandleLiveness, status: http.StatusOK, golden: "probe_success"},
+		"readiness": {handle: probes.HandleReadiness, status: http.StatusOK, golden: "probe_success"},
+		"unready":   {handle: unready.HandleReadiness, status: http.StatusServiceUnavailable, golden: "probe_unready"},
+		"status":    {handle: probes.HandleStatus, status: http.StatusOK, golden: "probe_status"},
+	}
+
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			rw := httptest.NewRecorder()
+
+			tc.handle(rw, httptest.NewRequest(http.MethodGet, "/", nil))
+
+			assert.Equal(t, tc.status, rw.Code)
+			assert.Equal(t, "application/json", rw.Header().Get("Content-Type"))
+			assert.Equal(t, golden(t, tc.golden), rw.Body.String())
+		})
+	}
+}
+
+func TestHTTPProbes_Status(t *testing.T) {
+	down := func(context.Context) error { return errors.New("dial tcp 10.0.0.12:5432: connection refused") }
+	components := func(m map[string]Status) func(context.Context) map[string]Status {
+		return func(context.Context) map[string]Status { return m }
+	}
+
+	testcases := map[string]struct {
+		probes HTTPProbes
+		body   string
+	}{
+		"no health check and no component": {
+			body: `{"status":"operational","components":{}}`,
+		},
+		"a service that is not ready is an outage, and says nothing of why": {
+			probes: HTTPProbes{CheckHealth: down},
+			body:   `{"status":"outage","components":{}}`,
+		},
+		"a custom readiness that refuses is an outage": {
+			probes: HTTPProbes{Readiness: func(*http.Request) int { return http.StatusServiceUnavailable }},
+			body:   `{"status":"outage","components":{}}`,
+		},
+		"a custom readiness wins over the health check": {
+			probes: HTTPProbes{CheckHealth: down, Readiness: func(*http.Request) int { return http.StatusNoContent }},
+			body:   `{"status":"operational","components":{}}`,
+		},
+		"a custom readiness returning no status is an outage": {
+			probes: HTTPProbes{Readiness: func(*http.Request) int { return 0 }},
+			body:   `{"status":"outage","components":{}}`,
+		},
+		"components are written in the order of their names": {
+			probes: HTTPProbes{Status: ConfigStatus{Components: components(map[string]Status{
+				"search": StatusOperational, "billing": StatusOperational, "orders": StatusOperational,
+			})}},
+			body: `{"status":"operational","components":{"billing":{"status":"operational"},"orders":{"status":"operational"},"search":{"status":"operational"}}}`,
+		},
+		"the worst component is the status": {
+			probes: HTTPProbes{Status: ConfigStatus{Components: components(map[string]Status{
+				"orders": StatusDegraded, "search": StatusOperational,
+			})}},
+			body: `{"status":"degraded","components":{"orders":{"status":"degraded"},"search":{"status":"operational"}}}`,
+		},
+		"an outage is worse than a degraded component": {
+			probes: HTTPProbes{Status: ConfigStatus{Components: components(map[string]Status{
+				"orders": StatusOutage, "search": StatusDegraded,
+			})}},
+			body: `{"status":"outage","components":{"orders":{"status":"outage"},"search":{"status":"degraded"}}}`,
+		},
+		"readiness is worse than its components": {
+			probes: HTTPProbes{CheckHealth: down, Status: ConfigStatus{Components: components(map[string]Status{"orders": StatusOperational})}},
+			body:   `{"status":"outage","components":{"orders":{"status":"operational"}}}`,
+		},
+		"a status nobody declared is degraded, and never written": {
+			probes: HTTPProbes{Status: ConfigStatus{Components: components(map[string]Status{"orders": "on fire", "search": ""})}},
+			body:   `{"status":"degraded","components":{"orders":{"status":"degraded"},"search":{"status":"degraded"}}}`,
+		},
+		"a function returning nothing is no component": {
+			probes: HTTPProbes{Status: ConfigStatus{Components: components(nil)}},
+			body:   `{"status":"operational","components":{}}`,
+		},
+	}
+
+	for name, tc := range testcases {
+		t.Run(name, func(t *testing.T) {
+			rw := httptest.NewRecorder()
+
+			tc.probes.HandleStatus(rw, httptest.NewRequest(http.MethodGet, PathStatus, nil))
+
+			// The body is the signal: the code is the same whatever it says.
+			assert.Equal(t, http.StatusOK, rw.Code)
+			assert.Equal(t, "application/json", rw.Header().Get("Content-Type"))
+			assert.Equal(t, "no-store", rw.Header().Get("Cache-Control"))
+			assert.Equal(t, `{"data":null,"extensions":{"metadata":`+tc.body+`}}`, rw.Body.String())
 		})
 	}
 }
