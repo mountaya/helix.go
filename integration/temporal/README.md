@@ -364,8 +364,9 @@ err := c.CreateSchedule(ctx, ProcessOrder, temporal.ScheduleOptions{
 
 `CreateSchedule` is meant to run on every startup of every replica. It creates the
 schedule when there is none, leaves an existing one alone when it matches the
-request, and updates it otherwise — keeping its state, so a schedule an operator
-paused stays paused. Two replicas creating it at the same time is not an error.
+request, and puts it back to what the request asks for otherwise, keeping its state:
+a schedule an operator paused stays paused, with its note. Two replicas creating or
+updating it at the same time is not an error.
 
 The schedule's ID is `ScheduleOptions.ID`, the workflow's name by default.
 
@@ -383,13 +384,19 @@ err := c.DeleteSchedule(ctx, "process-order-nightly")
 
 A schedule that does not exist is no error, so a program may delete on every startup one
 it no longer creates.
-`OverlapPolicy` defaults to `SCHEDULE_OVERLAP_POLICY_SKIP`. Whether a schedule
-matches is decided by a fingerprint of the request — workflow, task queue, cron
-expressions, overlap policy and input — recorded in the action's memo under
-`helix.schedule.fingerprint`, which therefore also appears on every workflow the
-schedule starts. A change made outside the code, in the Temporal UI, is left in
-place until the request itself changes, except for the workflow, the task queue
-and the overlap policy, which are compared as described.
+`OverlapPolicy` defaults to `SCHEDULE_OVERLAP_POLICY_SKIP`.
+
+The code wins at startup. A change made outside it, in the Temporal UI or with the
+CLI, to the schedule's spec, input, workflow, task queue, execution timeout, overlap
+policy or a catch-up window the request sets, is undone by the next `CreateSchedule`.
+Whether a schedule matches is decided by the parts the server describes as they were
+requested, and by two digests recorded in the action's memo: a fingerprint of the
+request under `helix.schedule.fingerprint`, and under `helix.schedule.described` a
+digest of the spec and the input as the server described them after the last write,
+since the server describes cron expressions as the calendars it compiled them to.
+Both therefore also appear on every workflow the schedule starts. Recording the second
+takes one more update after every create or update, and a schedule written by a
+release that did not record it is put back once.
 
 ### Worker mode (server)
 

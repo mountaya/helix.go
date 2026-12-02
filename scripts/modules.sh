@@ -3,7 +3,7 @@
 set -euo pipefail
 
 # Runs one check across every Go module: the root module, then each integration
-# ecosystem.json lists. `make lint`, `make test` and `make vulncheck` call it with
+# ecosystem.json lists. `mise run lint`, `mise run test` and `mise run vulncheck` call it with
 # the check's name, and each check collects the modules it fails in rather than
 # stopping at the first, so one run reports all of them.
 
@@ -44,7 +44,7 @@ esac
 
 # The tools come from mise.toml, at the versions CI runs.
 for tool in "${tools[@]}"; do
-  command -v "$tool" >/dev/null 2>&1 || { echo "$tool not found: run \`mise install\` (https://mise.jdx.dev), then make $mode from a shell with mise activated or as \`mise exec -- make $mode\`" 1>&2; exit 1; }
+  command -v "$tool" >/dev/null 2>&1 || { echo "$tool not found: run \`mise install\` (https://mise.jdx.dev), then \`mise run $mode\`" 1>&2; exit 1; }
 done
 
 # Every module is checked standalone, with the workspace off, because that is what

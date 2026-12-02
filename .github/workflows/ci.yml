@@ -43,11 +43,12 @@ jobs:
       # linter release cannot fail a build nothing in this repository changed.
       - uses: jdx/mise-action@6be3c7ed4c21d4f76b208d351d95aac273ebb76d # v5.2.4
         with:
-          version: 2026.9.15
+          version: 2026.12.0
 
-      # The gate, mise.toml's `ci` task: lint, test and govulncheck across every
-      # module, the same run `make release` requires before it tags. It also runs
-      # on the release commit itself, so the tagged tree is tested. The tests start
-      # their servers in containers, on the Docker the runner provides.
+      # The gate, mise.toml's `ci` task: its `lint`, `test` and `vulncheck` tasks
+      # across every module, the same run `mise run release` requires before it
+      # tags. It also runs on the release commit itself, so the tagged tree is
+      # tested. The tests start their servers in containers, on the Docker the
+      # runner provides.
       - name: Run the gate
         run: mise run ci

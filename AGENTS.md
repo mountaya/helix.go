@@ -9,23 +9,24 @@ integrations, each in its own module. Other projects consume it as an upstream d
 ## Commands
 
 ```bash
-mise install    # Go, jq, golangci-lint and govulncheck, at the versions mise.toml pins
-make init       # go mod tidy in every module
-make lint       # the linters, across every module
-make test       # the tests, across every module (needs Docker)
-make vulncheck  # govulncheck, across every module
-mise run ci     # the gate: lint, test and vulncheck, exactly as CI runs them
-bash ./scripts/release.sh --dry-run v0.26.0   # maintainers: preview a release; nothing is tagged, committed or pushed
-make release VERSION=v0.26.0   # maintainers: tidy check, gate, tag the root, tidy and tag the integrations against it, restore the local replaces
-bash ./scripts/release.sh --resume v0.26.0    # maintainers: continue a release that stopped after publishing the root's tag
+mise install         # Go, jq, golangci-lint and govulncheck, at the versions mise.toml pins
+mise run init        # go mod tidy in every module
+mise run lint        # the linters, across every module
+mise run test        # the tests, across every module (needs Docker)
+mise run vulncheck   # govulncheck, across every module
+mise run ci          # the gate: lint, test and vulncheck, exactly as CI runs them
+mise run release --dry-run v0.26.0   # maintainers: preview a release; nothing is tagged, committed or pushed
+mise run release v0.26.0             # maintainers: tidy check, gate, tag the root, tidy and tag the integrations against it, restore the local replaces
+mise run release --resume v0.26.0    # maintainers: continue a release that stopped after publishing the root's tag
 ```
 
-`make lint`, `make test` and `make vulncheck` each run `scripts/modules.sh` with the check's
-name, over the root module and every integration `ecosystem.json` lists.
+`mise tasks` lists every task. `mise run lint`, `mise run test` and `mise run vulncheck` each run
+`scripts/modules.sh` with the check's name, over the root module and every integration
+`ecosystem.json` lists; `scripts/README.md` says what each script is for.
 
 Every tool these commands run is pinned in `mise.toml` (https://mise.jdx.dev), and CI installs
-the same versions from it: change a version there and nowhere else. In a shell without mise
-activated, run a command as `mise exec -- make lint`.
+the same versions from it: change a version there and nowhere else. `mise run` puts them on the
+`PATH` whether or not the shell activates mise.
 
 Integration modules are standalone: each has its own `go.mod` with a local `replace` back to
 the root. Run module commands with `GOWORK=off`, so `go.sum` stays complete for the standalone

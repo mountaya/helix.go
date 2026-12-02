@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
@@ -42,23 +43,34 @@ func testScheduleOptions(t *testing.T, c *Client, opts ScheduleOptions, input or
 }
 
 // describedAs returns the description Temporal gives of the schedule request
-// created: memo values come back as the payloads the server stores.
+// created, once CreateSchedule recorded the digest of it: the input and the memo
+// values come back as the payloads the server stores.
 func describedAs(t *testing.T, request client.ScheduleOptions) *client.ScheduleDescription {
 	t.Helper()
 
-	action := *request.Action.(*client.ScheduleWorkflowAction)
-
-	memo := make(map[string]any, len(action.Memo))
-	for k, v := range action.Memo {
+	toPayload := func(v any) *commonpb.Payload {
 		payload, err := converter.GetDefaultDataConverter().ToPayload(v)
 		require.NoError(t, err)
 
-		memo[k] = payload
+		return payload
 	}
 
+	action := *request.Action.(*client.ScheduleWorkflowAction)
+
+	args := make([]any, len(action.Args))
+	for i, arg := range action.Args {
+		args[i] = toPayload(arg)
+	}
+
+	memo := make(map[string]any, len(action.Memo)+1)
+	for k, v := range action.Memo {
+		memo[k] = toPayload(v)
+	}
+
+	action.Args = args
 	action.Memo = memo
 
-	return &client.ScheduleDescription{
+	desc := &client.ScheduleDescription{
 		Schedule: client.Schedule{
 			Action: &action,
 			Spec:   &client.ScheduleSpec{},
@@ -66,6 +78,13 @@ func describedAs(t *testing.T, request client.ScheduleOptions) *client.ScheduleD
 			State:  &client.ScheduleState{Paused: true, Note: "paused by an operator"},
 		},
 	}
+
+	digest, ok := describedDigest(desc)
+	require.True(t, ok)
+
+	memo[scheduleDescribedMemo] = toPayload(digest)
+
+	return desc
 }
 
 func TestCreateSchedule_ScheduleDoesNotExist(t *testing.T) {
@@ -79,6 +98,9 @@ func TestCreateSchedule_ScheduleDoesNotExist(t *testing.T) {
 	mockScheduleClient.On("GetHandle", mock.Anything, "process-order").Return(mockHandle)
 	mockHandle.On("Describe", mock.Anything).Return(nil, serviceerror.NewNotFound("schedule not found"))
 	mockScheduleClient.On("Create", mock.Anything, request).Return(mockHandle, nil)
+
+	// Once created, the digest of what the server describes is recorded on it.
+	mockHandle.On("Update", mock.Anything, mock.Anything).Return(nil).Once()
 
 	require.NoError(t, c.createSchedule(t.Context(), request))
 
@@ -122,7 +144,10 @@ func TestCreateSchedule_ChangedCronUpdatesTheSchedule(t *testing.T) {
 		var err error
 		update, err = opts.DoUpdate(client.ScheduleUpdateInput{Description: *existing})
 		require.NoError(t, err)
-	}).Return(nil)
+	}).Return(nil).Once()
+
+	// The second update records the digest of what the server describes.
+	mockHandle.On("Update", mock.Anything, mock.Anything).Return(nil).Once()
 
 	require.NoError(t, c.createSchedule(t.Context(), request))
 
@@ -192,7 +217,8 @@ func TestCreateSchedule_UpdateAppliesTheWindowAndTheTimeout(t *testing.T) {
 		var err error
 		update, err = opts.DoUpdate(client.ScheduleUpdateInput{Description: *existing})
 		require.NoError(t, err)
-	}).Return(nil)
+	}).Return(nil).Once()
+	mockHandle.On("Update", mock.Anything, mock.Anything).Return(nil).Once()
 
 	require.NoError(t, c.createSchedule(t.Context(), request))
 
@@ -408,10 +434,9 @@ func TestScheduleOptions(t *testing.T) {
 	})
 
 	// Every schedule carries the fingerprint the release that created it recorded,
-	// so a change to how it is computed updates every schedule once, undoing what
-	// was changed in the Temporal UI. The input holds what json/v2 would encode
-	// differently or not at all: a duration, a map, characters v1 escapes for
-	// HTML, and a nil slice.
+	// so a change to how it is computed updates every schedule once. The input
+	// holds what json/v2 would encode differently or not at all: a duration, a
+	// map, characters v1 escapes for HTML, and a nil slice.
 	t.Run("the fingerprint is the one earlier releases recorded", func(t *testing.T) {
 		got, err := scheduleFingerprint("process-order", ScheduleOptions{
 			TaskQueue:       "orders",

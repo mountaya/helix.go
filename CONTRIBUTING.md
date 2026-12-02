@@ -20,28 +20,28 @@ with is older than the module's `go` directive, and a packaged binary is often
 built with an older Go.
 
 With mise activated in your shell (`eval "$(mise activate zsh)"`, or bash or fish),
-the pinned tools are the ones on your `PATH` in the repository. Without it, run a
-command through mise, as in `mise exec -- make lint`.
+the pinned tools are the ones on your `PATH` in the repository. Without it, `mise run`
+puts them there for the task it runs.
 
 ```sh
-mise install     # once, and again whenever mise.toml changes
-make init        # regenerate go.work + tidy every module
-make lint        # golangci-lint across all modules
-make test        # go test across all modules (needs Docker)
-make vulncheck   # govulncheck across all modules
-mise run ci      # all three, in the order CI runs them
+mise install         # once, and again whenever mise.toml changes
+mise run init        # regenerate go.work + tidy every module
+mise run lint        # golangci-lint across all modules
+mise run test        # go test across all modules (needs Docker)
+mise run vulncheck   # govulncheck across all modules
+mise run ci          # all three, in the order CI runs them
 ```
 
-`make lint`, `make test` and `make vulncheck` are one script, `scripts/modules.sh`,
+`mise tasks` lists them. `mise run lint`, `mise run test` and `mise run vulncheck` are one script, `scripts/modules.sh`,
 run with the check's name. It runs the check in the root module and in every
 integration `ecosystem.json` lists, and reports every module that failed rather
 than stopping at the first. Several integrations test against real servers started
-in containers, so `make test` needs Docker running.
+in containers, so `mise run test` needs Docker running.
 
 CI runs `mise run ci` on every push to `main` and on every pull request, with the
 same tool versions and the same mise version that `mise.toml` sets.
 
-`go.work` is gitignored and does not exist on a fresh clone; `make init` creates
+`go.work` is gitignored and does not exist on a fresh clone; `mise run init` creates
 it. Note that `scripts/mod-tidy.sh` deliberately tidies with `GOWORK=off`: in
 workspace mode the resolved hashes land in `go.work.sum` instead of each module's
 own `go.sum`, which breaks the standalone per-module builds that CI performs.
@@ -64,9 +64,9 @@ integration. Go consumers need nothing else, since the module proxy serves every
 module straight from its tag, so the release script creates no GitHub release.
 
 ```sh
-bash ./scripts/release.sh --dry-run v0.26.0   # every check, and the commands it would run
-make release VERSION=v0.26.0                  # the release itself
-bash ./scripts/release.sh --resume v0.26.0    # continue a release stopped after the root's tag
+mise run release --dry-run v0.26.0   # every check, and the commands it would run
+mise run release v0.26.0             # the release itself
+mise run release --resume v0.26.0    # continue a release stopped after the root's tag
 ```
 
 `scripts/release.sh` refuses to start unless the working tree is clean, untracked

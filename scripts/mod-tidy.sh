@@ -2,11 +2,16 @@
 
 set -euo pipefail
 
+# Tidies every module standalone: go.work regenerated, the workspace's build list synced into each
+# member's go.mod, then `go mod tidy` in the root and in each integration ecosystem.json lists, with
+# the workspace off, so each go.sum is complete for the standalone builds CI runs. `mise run init`
+# runs it.
+
 export GOPRIVATE="github.com/mountaya/*"
 
 # The tools come from mise.toml, at the versions CI runs.
 for tool in go jq; do
-  command -v "$tool" >/dev/null 2>&1 || { echo "$tool not found: run \`mise install\` (https://mise.jdx.dev), then make init from a shell with mise activated or as \`mise exec -- make init\`" 1>&2; exit 1; }
+  command -v "$tool" >/dev/null 2>&1 || { echo "$tool not found: run \`mise install\` (https://mise.jdx.dev), then \`mise run init\`" 1>&2; exit 1; }
 done
 
 # go.work is gitignored, so it does not exist on a fresh clone. Create it before

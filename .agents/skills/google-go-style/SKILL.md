@@ -154,7 +154,7 @@ package in this ecosystem. Respect that constraint.
 
 **Imports are grouped in three blocks**: stdlib, then
 `github.com/mountaya/helix.go/...`, then third-party. This is stricter than
-`gofmt`/`goimports` enforces; `make lint` checks it, with golangci-lint's `gci`.
+`gofmt`/`goimports` enforces; `mise run lint` checks it, with golangci-lint's `gci`.
 
 **JSON is `encoding/json/v2`.** Its `omitempty` drops a member that encodes as
 empty JSON (`null`, `""`, `[]`, `{}`), so a number or a bool that must not be

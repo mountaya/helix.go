@@ -3,7 +3,7 @@
 #
 # The oldest mise allowed to read this file, and the version CI runs, so no contributor's
 # mise is older than the one CI checks with.
-min_version = "2026.9.15"
+min_version = "2026.12.0"
 
 [tools]
 # go.mod's `go` line names the oldest Go every module builds with; this is the one used here.
@@ -14,9 +14,38 @@ jq = "1.8.2"
 "go:github.com/golangci/golangci-lint/v2/cmd/golangci-lint" = "2.15.0"
 "go:golang.org/x/vuln/cmd/govulncheck" = "1.10.0"
 
-# The gate: what CI runs on every push and pull request, and what `make release` runs before
-# it tags anything. The tests need Docker: several modules test against real servers started
-# in containers.
+# Every command this repository has: `mise tasks` lists them, and each runs with the tools above
+# on PATH, whether or not the shell activates mise.
+[tasks.init]
+description = "Regenerate go.work and tidy every module, each with the workspace off"
+run = "bash ./scripts/mod-tidy.sh"
+
+[tasks.lint]
+description = "golangci-lint across every module"
+run = "bash ./scripts/modules.sh lint"
+
+# The tests need Docker: several modules test against real servers started in containers.
+[tasks.test]
+description = "go test across every module (needs Docker)"
+run = "bash ./scripts/modules.sh test"
+
+[tasks.vulncheck]
+description = "govulncheck across every module: the known vulnerabilities reachable from each"
+run = "bash ./scripts/modules.sh vulncheck"
+
+# The gate: what CI runs on every push and pull request, and what `mise run release` runs before
+# it tags anything.
+[tasks."ci:quick"]
+description = "The quick gate, which the workspace gate runs: golangci-lint across every module, no Docker needed"
+run = [{ task = "lint" }]
+
 [tasks.ci]
 description = "Lint, test and govulncheck every module"
-run = "make lint test vulncheck"
+run = [{ task = "lint" }, { task = "test" }, { task = "vulncheck" }]
+
+# Maintainers only: the tidy check, the gate, the root's tag, then each integration tidied and
+# tagged against it, and the local replaces restored. `mise run release --dry-run <version>`
+# previews it and changes nothing; `--resume` continues one stopped after the root's tag.
+[tasks.release]
+description = "Release every module at one version, as tags (maintainers): mise run release v0.26.0"
+run = "bash ./scripts/release.sh"

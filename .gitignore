@@ -1,4 +1,4 @@
-# Go: `make init` writes the workspace files
+# Go: `mise run init` writes the workspace files
 go.work
 go.work.sum
 *.test

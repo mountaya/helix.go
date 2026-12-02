@@ -23,8 +23,8 @@ set -euo pipefail
 # the wait for the module proxy.
 
 usage() {
-  echo "Usage: make release VERSION=<version>, or bash ./scripts/release.sh [--dry-run] [--resume] <version>" 1>&2
-  echo "Example: make release VERSION=v0.23.0" 1>&2
+  echo "Usage: mise run release [--dry-run] [--resume] <version>, or bash ./scripts/release.sh [--dry-run] [--resume] <version>" 1>&2
+  echo "Example: mise run release v0.23.0" 1>&2
   echo "--resume continues a release that stopped after it published the root's tag" 1>&2
   exit 1
 }
@@ -79,7 +79,7 @@ fi
 # tagged or pushed, so a missing one cannot stop a release halfway.
 command -v mise >/dev/null 2>&1 || refuse "mise not found: install it (https://mise.jdx.dev), since the release runs the gate as \`mise run ci\`"
 for tool in go jq; do
-  command -v "$tool" >/dev/null 2>&1 || { echo "$tool not found: run \`mise install\` (https://mise.jdx.dev), then make release from a shell with mise activated or as \`mise exec -- make release VERSION=<version>\`" 1>&2; exit 1; }
+  command -v "$tool" >/dev/null 2>&1 || { echo "$tool not found: run \`mise install\` (https://mise.jdx.dev), then \`mise run release <version>\`" 1>&2; exit 1; }
 done
 
 cd "$(dirname "$0")/.."
@@ -155,7 +155,7 @@ done
 
 # What is left to do by hand when the post-release commit fails. Every tag is
 # public by then, so the release itself is done.
-post_release_by_hand="Restore each integration's replace with \`go mod edit -replace $root_module=../../ integration/<id>/go.mod\`, run \`make init\`, then commit what changed as \"version(scripts): Apply post-release of $version\" and push main."
+post_release_by_hand="Restore each integration's replace with \`go mod edit -replace $root_module=../../ integration/<id>/go.mod\`, run \`mise run init\`, then commit what changed as \"version(scripts): Apply post-release of $version\" and push main."
 
 # Phase 0: Check the repository, tidy, and run the gate.
 #

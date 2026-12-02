@@ -95,7 +95,7 @@ linters:
       - linters: [unused]
         text: "identifier"
 
-# Formatting is checked as part of `make lint`, so that an unformatted file fails
+# Formatting is checked as part of `mise run lint`, so that an unformatted file fails
 # CI rather than reaching review.
 formatters:
   enable:
