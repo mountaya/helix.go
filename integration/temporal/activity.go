@@ -145,7 +145,10 @@ func (ar *ActivityRun[Result]) AwaitInto(ctx workflow.Context, dst *Result) erro
 }
 
 // withDefaultActivityOptions returns a copy of ctx whose activity options are the
-// ones ctx carries, with every field it leaves unset taken from defaults.
+// ones ctx carries, with every field it leaves unset taken from defaults, save two:
+// VersioningIntent, which belongs to the Worker Versioning the SDK deprecates in
+// favour of Worker Deployment Versioning (ConfigWorker.Versioning), and the
+// experimental EventGroups.
 //
 // A workflow context always carries a task queue — the workflow's own, which the
 // SDK sets before the workflow runs — so that one counts as unset. The two
@@ -175,13 +178,6 @@ func withDefaultActivityOptions(ctx workflow.Context, defaults workflow.Activity
 	if opts.RetryPolicy == nil {
 		opts.RetryPolicy = defaults.RetryPolicy
 	}
-
-	// Deprecated by the SDK in favour of worker deployment versioning, and still
-	// honoured for an activity that sets it, as it was before options were merged.
-	if opts.VersioningIntent == 0 { //nolint:staticcheck // see above
-		opts.VersioningIntent = defaults.VersioningIntent //nolint:staticcheck // see above
-	}
-
 	if opts.Summary == "" {
 		opts.Summary = defaults.Summary
 	}

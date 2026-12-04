@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
@@ -276,6 +277,48 @@ func TestDescribeTaskQueue(t *testing.T) {
 		require.Len(t, got.Pollers, 2)
 		assert.Equal(t, TaskQueuePoller{Identity: "1@worker-a@", LastAccessTime: polledAt}, got.Pollers[0])
 		assert.Equal(t, "1@worker-b@", got.Pollers[1].Identity)
+	})
+
+	t.Run("the versions the pollers run and the work is routed to are described", func(t *testing.T) {
+		c, mockClient := newTestClient(t)
+		mockClient.On("DescribeTaskQueue", mock.Anything, "orders", enumspb.TASK_QUEUE_TYPE_WORKFLOW).Return(&workflowservice.DescribeTaskQueueResponse{
+			Pollers: []*taskqueuepb.PollerInfo{
+				{Identity: "1@worker-v2@", DeploymentOptions: &deploymentpb.WorkerDeploymentOptions{
+					DeploymentName:       "orders",
+					BuildId:              "v2",
+					WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
+				}},
+				{Identity: "1@worker-unversioned@"},
+			},
+			VersioningInfo: &taskqueuepb.TaskQueueVersioningInfo{
+				CurrentDeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "orders", BuildId: "v1"},
+				RampingDeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "orders", BuildId: "v2"},
+				RampingVersionPercentage: 25,
+			},
+		}, nil)
+
+		got, err := c.DescribeTaskQueue(t.Context(), "orders", enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+
+		require.NoError(t, err)
+		require.Len(t, got.Pollers, 2)
+		assert.Equal(t, &DeploymentVersion{DeploymentName: "orders", BuildID: "v2"}, got.Pollers[0].Version)
+		assert.Nil(t, got.Pollers[1].Version, "an unversioned poller runs no version")
+		assert.Equal(t, &DeploymentVersion{DeploymentName: "orders", BuildID: "v1"}, got.CurrentVersion)
+		assert.Equal(t, &DeploymentVersion{DeploymentName: "orders", BuildID: "v2"}, got.RampingVersion)
+		assert.Equal(t, float32(25), got.RampingPercentage)
+	})
+
+	t.Run("a task queue routed to unversioned workers has no current version", func(t *testing.T) {
+		c, mockClient := newTestClient(t)
+		mockClient.On("DescribeTaskQueue", mock.Anything, "orders", enumspb.TASK_QUEUE_TYPE_WORKFLOW).Return(&workflowservice.DescribeTaskQueueResponse{
+			VersioningInfo: &taskqueuepb.TaskQueueVersioningInfo{},
+		}, nil)
+
+		got, err := c.DescribeTaskQueue(t.Context(), "orders", enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+
+		require.NoError(t, err)
+		assert.Nil(t, got.CurrentVersion)
+		assert.Nil(t, got.RampingVersion)
 	})
 
 	t.Run("a task queue nobody polls has no poller", func(t *testing.T) {

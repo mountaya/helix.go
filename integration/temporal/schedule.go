@@ -112,7 +112,10 @@ func (opts ScheduleOptions) validate() []errorstack.Entry {
 }
 
 // CreateSchedule makes sure a Temporal Schedule starts wf with input as opts
-// describes, and is meant to be called on every startup of every replica.
+// describes, and is meant to be called on every startup of every replica, or by a
+// versioned worker (ConfigWorker.Versioning) from Worker.OnCurrent: under Worker
+// Versioning, a replica of an earlier version that restarts while that version
+// drains would otherwise put the schedule back to what the earlier code asked for.
 //
 // It creates the schedule when there is none. When there is one already, it
 // leaves it alone if it matches the request, with no error and none recorded in

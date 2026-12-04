@@ -9,6 +9,7 @@ import (
 	"github.com/mountaya/helix.go/integration"
 
 	"github.com/stretchr/testify/assert"
+	"go.temporal.io/sdk/workflow"
 )
 
 // defaultClient is the client configuration an empty ConfigClient sanitizes to.
@@ -166,6 +167,65 @@ func TestConfigWorker_Sanitize(t *testing.T) {
 					Path:    []any{"config", "stop_timeout"},
 				},
 			),
+		},
+		{
+			name: "a session worker, which the SDK does not version, returns an error when versioning is enabled",
+			before: ConfigWorker{
+				TaskQueue:           "queue",
+				EnableSessionWorker: true,
+				Versioning: ConfigVersioning{
+					Enabled:        true,
+					DeploymentName: "orders",
+					BuildID:        "v1",
+				},
+			},
+			err: errorstack.NewValidation(
+				errorstack.Entry{
+					Message: "Must be false when versioning is enabled",
+					Path:    []any{"config", "enable_session_worker"},
+				},
+			),
+		},
+		{
+			name: "versioning entries are reported under config.versioning",
+			before: ConfigWorker{
+				TaskQueue:  "queue",
+				Versioning: ConfigVersioning{Enabled: true},
+			},
+			err: errorstack.NewValidation(
+				errorstack.Entry{
+					Message: "Must be set",
+					Path:    []any{"config", "versioning", "deployment_name"},
+				},
+				errorstack.Entry{
+					Message: "Must be set",
+					Path:    []any{"config", "versioning", "build_id"},
+				},
+			),
+		},
+		{
+			name: "versioning is preserved",
+			before: ConfigWorker{
+				TaskQueue: "queue",
+				Versioning: ConfigVersioning{
+					Enabled:         true,
+					DeploymentName:  "orders",
+					BuildID:         "v1",
+					DefaultBehavior: workflow.VersioningBehaviorPinned,
+				},
+			},
+			after: ConfigWorker{
+				Client:    defaultClient,
+				TaskQueue: "queue",
+				Versioning: ConfigVersioning{
+					Enabled:         true,
+					DeploymentName:  "orders",
+					BuildID:         "v1",
+					DefaultBehavior: workflow.VersioningBehaviorPinned,
+				},
+				StopTimeout: 25 * time.Second,
+			},
+			err: nil,
 		},
 		{
 			name: "client entries are reported under config.client",

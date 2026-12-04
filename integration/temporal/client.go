@@ -5,8 +5,10 @@ import (
 	"errors"
 	"time"
 
+	"github.com/mountaya/helix.go/errorstack"
 	"github.com/mountaya/helix.go/service"
 
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
@@ -205,6 +207,93 @@ func (c *Client) UpdateWorkflow[Input, Result any](
 	return result, err
 }
 
+// UpdateWithStartWorkflow sends an update to the workflow whose ID is opts.ID,
+// starting it with input first when it is not running, and waits for the update to
+// complete. It returns a handle on the run the update was sent to, and the update's
+// result. Input and Result are inferred from wf, and UpdateInput and UpdateResult
+// from u.
+//
+// It is how a client has a workflow answer early, before the workflow finishes: the
+// update's handler answers while the run goes on. opts.WorkflowIDConflictPolicy says
+// what a run already open under opts.ID means.
+// enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING sends it the update, which is how
+// a client reaches a workflow it creates on first use, and
+// enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL refuses it, for one run per request. Both
+// opts.ID and opts.WorkflowIDConflictPolicy are required: either left unset is a
+// validation error, returned before any request.
+//
+// The start and the update are not one atomic operation: a run can be started that
+// the update did not reach. A client that tries again then finds the run open, and
+// under USE_EXISTING sends it the update again, which WithUpdateID makes the same
+// update rather than a second one.
+//
+// An update the workflow's validator rejects returns that rejection as the error,
+// along with the handle on the run, which was started or found all the same.
+func (c *Client) UpdateWithStartWorkflow[Input, Result, UpdateInput, UpdateResult any](
+	ctx context.Context,
+	wf Workflow[Input, Result],
+	u Update[UpdateInput, UpdateResult],
+	opts client.StartWorkflowOptions,
+	input Input,
+	updateInput UpdateInput,
+	updateOpts ...UpdateOption,
+) (*WorkflowRun[Result], UpdateResult, error) {
+	var result UpdateResult
+
+	if entries := updateWithStartEntries(opts); len(entries) > 0 {
+		return nil, result, errorstack.NewValidation(entries...)
+	}
+
+	options := client.UpdateWorkflowOptions{
+		UpdateName:   u.name,
+		Args:         []any{updateInput},
+		WaitForStage: client.WorkflowUpdateStageCompleted,
+	}
+	for _, opt := range updateOpts {
+		opt(&options)
+	}
+
+	start := c.client.NewWithStartWorkflowOperation(opts, wf.name, input)
+	handle, err := c.client.UpdateWithStartWorkflow(ctx, client.UpdateWithStartWorkflowOptions{
+		StartWorkflowOperation: start,
+		UpdateOptions:          options,
+	})
+	if err != nil {
+		return nil, result, err
+	}
+
+	run, err := start.Get(ctx)
+	if err != nil {
+		return nil, result, err
+	}
+
+	err = handle.Get(ctx, &result)
+	return &WorkflowRun[Result]{run: run}, result, err
+}
+
+// updateWithStartEntries returns the validation entries of what opts lacks for
+// UpdateWithStartWorkflow: the workflow ID the update is sent to, and what a run
+// already open under it means.
+func updateWithStartEntries(opts client.StartWorkflowOptions) []errorstack.Entry {
+	var entries []errorstack.Entry
+
+	if opts.ID == "" {
+		entries = append(entries, errorstack.Entry{
+			Message: "Must be set",
+			Path:    []any{"options", "id"},
+		})
+	}
+
+	if opts.WorkflowIDConflictPolicy == enumspb.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED {
+		entries = append(entries, errorstack.Entry{
+			Message: "Must be set",
+			Path:    []any{"options", "workflow_id_conflict_policy"},
+		})
+	}
+
+	return entries
+}
+
 // CancelWorkflow requests the cancellation of a workflow execution. The workflow
 // sees its context cancelled and decides how to wind down. An empty runID targets
 // the latest run for workflowID.
@@ -315,6 +404,17 @@ func closedStatus(status enumspb.WorkflowExecutionStatus) bool {
 	}
 }
 
+// DeploymentVersion identifies a version of a Worker Deployment (ConfigVersioning).
+type DeploymentVersion struct {
+
+	// DeploymentName names the Worker Deployment.
+	DeploymentName string
+
+	// BuildID identifies the version within the deployment: the code its workers
+	// run.
+	BuildID string
+}
+
 // TaskQueuePoller is a worker that polls a task queue.
 type TaskQueuePoller struct {
 
@@ -324,18 +424,42 @@ type TaskQueuePoller struct {
 	// LastAccessTime is when the worker last polled the task queue. A worker long-polls,
 	// so an idle one polls about once a minute.
 	LastAccessTime time.Time
+
+	// Version is the version of its Worker Deployment the worker runs, or nil for an
+	// unversioned worker.
+	Version *DeploymentVersion
 }
 
 // TaskQueueDescription is what the server knows of a task queue.
 type TaskQueueDescription struct {
 
-	// Pollers are the workers that polled the task queue in the last few minutes.
+	// Pollers are the workers that polled the task queue in the last few minutes,
+	// whatever version each runs.
 	Pollers []TaskQueuePoller
+
+	// CurrentVersion is the version the task queue's new work is routed to: new
+	// workflows, and the tasks of AutoUpgrade and unversioned ones. It is nil while
+	// that work goes to unversioned workers. A Pinned workflow's tasks go to its own
+	// version, whichever is current.
+	CurrentVersion *DeploymentVersion
+
+	// RampingVersion is the version that takes RampingPercentage of the new work
+	// from CurrentVersion while it is rolled out, or nil when none is.
+	RampingVersion *DeploymentVersion
+
+	// RampingPercentage is the share of the new work, from 0 to 100, that goes to
+	// RampingVersion.
+	RampingPercentage float32
 }
 
 // DescribeTaskQueue describes the workers polling taskQueue for the tasks of kind,
-// workflow or activity ones. A task queue nobody polls is described with no poller:
-// the server creates a task queue when it is first used, so it has no name to refuse.
+// workflow or activity ones, and the versions its work is routed to. A task queue
+// nobody polls is described with no poller: the server creates a task queue when it
+// is first used, so it has no name to refuse.
+//
+// A worker is healthy for the task queue's new work when it runs CurrentVersion, or
+// is unversioned while CurrentVersion is nil: one of a version that is not current
+// any more polls only for the Pinned workflows still open on it.
 func (c *Client) DescribeTaskQueue(ctx context.Context, taskQueue string, kind enumspb.TaskQueueType) (*TaskQueueDescription, error) {
 	described, err := c.client.DescribeTaskQueue(ctx, taskQueue, kind)
 	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
@@ -351,8 +475,42 @@ func (c *Client) DescribeTaskQueue(ctx context.Context, taskQueue string, kind e
 		description.Pollers = append(description.Pollers, TaskQueuePoller{
 			Identity:       poller.GetIdentity(),
 			LastAccessTime: poller.GetLastAccessTime().AsTime(),
+			Version:        pollerVersion(poller.GetDeploymentOptions()),
 		})
 	}
 
+	if info := described.GetVersioningInfo(); info != nil {
+		description.CurrentVersion = deploymentVersion(info.GetCurrentDeploymentVersion())
+		description.RampingVersion = deploymentVersion(info.GetRampingDeploymentVersion())
+		description.RampingPercentage = info.GetRampingVersionPercentage()
+	}
+
 	return description, nil
+}
+
+// pollerVersion returns the version a poller that sent opts runs, or nil when it
+// polls unversioned: a worker may send its deployment's name and Build ID without
+// being versioned.
+func pollerVersion(opts *deploymentpb.WorkerDeploymentOptions) *DeploymentVersion {
+	if opts.GetWorkerVersioningMode() != enumspb.WORKER_VERSIONING_MODE_VERSIONED {
+		return nil
+	}
+
+	return &DeploymentVersion{
+		DeploymentName: opts.GetDeploymentName(),
+		BuildID:        opts.GetBuildId(),
+	}
+}
+
+// deploymentVersion returns the DeploymentVersion of version, or nil when version is
+// nil: the unversioned workers.
+func deploymentVersion(version *deploymentpb.WorkerDeploymentVersion) *DeploymentVersion {
+	if version == nil {
+		return nil
+	}
+
+	return &DeploymentVersion{
+		DeploymentName: version.GetDeploymentName(),
+		BuildID:        version.GetBuildId(),
+	}
 }

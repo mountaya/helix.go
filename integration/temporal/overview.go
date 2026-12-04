@@ -5,7 +5,9 @@
 // Connect registers a client-only connection with a Service as a dependency. New
 // registers a worker as a server, and the client it polls with as a dependency.
 // Both hand back handles without lifecycle methods: the Service starts, drains and
-// closes what they registered.
+// closes what they registered. A worker opts into Worker Versioning with
+// ConfigWorker.Versioning, each workflow declaring its versioning behavior when it is
+// registered.
 //
 // The Event set on a context with event.NewContext travels with the work, in a
 // header of its own that Temporal persists in workflow history. By default it

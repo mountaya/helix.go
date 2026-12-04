@@ -72,6 +72,20 @@ Used by `temporal.New()`.
   telemetry (`temporal.name`). The worker is registered as a server under it, and
   its client as a dependency under it too. Default: `TaskQueue`.
 - `TaskQueue` (`string`) — Task queue the worker polls. **Required**.
+- `Versioning` (`ConfigVersioning`) — Opts the worker into
+  [Worker Versioning](#worker-versioning). Default: unversioned.
+  - `Enabled` (`bool`) — Version the worker. When disabled, the other fields are
+    ignored. Default: `false`.
+  - `DeploymentName` (`string`) — The Worker Deployment the worker belongs to: the
+    service, all of whose workers use the same name whatever their task queue.
+    **Required** when `Enabled`.
+  - `BuildID` (`string`) — The version of the deployment the worker runs: the same
+    for every worker running the same code, and a new one for every change to it.
+    **Required** when `Enabled`.
+  - `DefaultBehavior` (`workflow.VersioningBehavior`) — The versioning behavior of a
+    workflow registered without one. Left unspecified, as Temporal recommends, every
+    workflow declares its own, and registering one that does not panics. In JSON, `1`
+    is Pinned and `2` AutoUpgrade. Default: unspecified.
 - `MaxConcurrentActivities` (`int`) — How many activities the worker runs at once.
   An activity task is polled only while a slot is free, so this is what bounds the
   memory, the connections and the upstream calls the activities of one worker hold
@@ -86,7 +100,8 @@ Used by `temporal.New()`.
   Default: `100000`.
 - `TaskQueueActivitiesPerSecond` (`float64`) — Max activities per second for the
   entire task queue (server-managed). Default: `100000`.
-- `EnableSessionWorker` (`bool`) — Enable Temporal session worker. Default: `false`.
+- `EnableSessionWorker` (`bool`) — Enable Temporal session worker. Refused along with
+  `Versioning`, which the SDK does not support for sessions. Default: `false`.
 - `DisableWorkflowWorker` (`bool`) — Serve the task queue's activities and nothing
   else: no workflow task is polled, on the task queue or a sticky queue. A worker
   polls for workflow tasks whether or not a workflow is registered, so this is what a
@@ -320,7 +335,24 @@ order, err := c.UpdateWorkflow(ctx, AddItem, workflowID, "", "item_3")
 // first one's outcome rather than adding the item twice.
 order, err = c.UpdateWorkflow(ctx, AddItem, workflowID, "", "item_3",
   temporal.WithUpdateID(requestID))
+
+// Send an update, starting the workflow first if it is not running, and wait for
+// its result.
+run, order, err := c.UpdateWithStartWorkflow(ctx, ProcessOrder, AddItem, client.StartWorkflowOptions{
+  ID:                       "order-123",
+  TaskQueue:                "orders",
+  WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+}, OrderInput{UserID: "usr_123"}, "item_3", temporal.WithUpdateID(requestID))
 ```
+
+`UpdateWithStartWorkflow` is how a workflow answers a client early, before it
+finishes: the update's handler answers while the run goes on. It needs the workflow
+ID and `WorkflowIDConflictPolicy`, which says what a run already open under that ID
+means: `USE_EXISTING` sends it the update, for a workflow created on first use, and
+`FAIL` refuses it, for one run per request. Leaving either unset is a validation
+error, returned before any request. The start and the update are not atomic: a run
+can be started that the update did not reach, and a client that tries again under
+`USE_EXISTING` sends it the update again, which `WithUpdateID` makes the same update.
 
 #### Managing workflows
 
@@ -344,12 +376,20 @@ err = c.DataConverter().FromPayload(desc.Memo.GetFields()["requested_by"], &requ
 ```go
 description, err := c.DescribeTaskQueue(ctx, "orders", enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 for _, poller := range description.Pollers {
-  // poller.Identity, poller.LastAccessTime
+  // poller.Identity, poller.LastAccessTime, poller.Version
 }
 ```
 
 The workers that polled the task queue in the last few minutes, and when each last did. A
 task queue nobody polls has no poller, whether or not it was ever used.
+
+Under [Worker Versioning](#worker-versioning), each poller's `Version` is the version of
+its Worker Deployment it runs, `nil` for an unversioned one, and the description says
+where the task queue's new work goes: to `CurrentVersion`, or to unversioned workers
+while it is `nil`, with `RampingPercentage` of it to `RampingVersion` during a rollout.
+A worker of a version that is no longer current polls only for the Pinned workflows
+still open on it, so the workers serving new work are the ones running
+`CurrentVersion`.
 
 #### Scheduling workflows
 
@@ -367,6 +407,11 @@ schedule when there is none, leaves an existing one alone when it matches the
 request, and puts it back to what the request asks for otherwise, keeping its state:
 a schedule an operator paused stays paused, with its note. Two replicas creating or
 updating it at the same time is not an error.
+
+A [versioned](#worker-versioning) worker calls it from `Worker.OnCurrent` instead, so
+that only the version serving new work writes the schedule: a replica of an earlier
+version that restarts while that version drains would otherwise put the schedule back
+to what the earlier code asked for.
 
 The schedule's ID is `ScheduleOptions.ID`, the workflow's name by default.
 
@@ -518,6 +563,11 @@ The workflow's own task queue, which the SDK puts on every workflow context, cou
 as unset: an activity declared with a `TaskQueue` runs there unless the context
 names another one.
 
+`VersioningIntent` is not taken from the declared options: it belongs to the Worker
+Versioning the SDK deprecates in favour of
+[Worker Deployment Versioning](https://docs.temporal.io/worker-versioning), which
+`ConfigWorker.Versioning` configures (see [Worker Versioning](#worker-versioning)).
+
 #### Repeatable activities
 
 For activities that run multiple times with different configurations, use
@@ -609,6 +659,162 @@ selector.AddReceive(CancelOrder.Channel(ctx), func(ch workflow.ReceiveChannel, _
 selector.AddFuture(workflow.NewTimer(ctx, time.Hour), func(workflow.Future) {})
 selector.Select(ctx)
 ```
+
+#### Child workflows
+
+```go
+var ShipOrder = temporal.NewWorkflow[ShipInput, ShipResult]("ship-order")
+
+worker.RegisterWorkflow(ProcessOrder, func(ctx workflow.Context, input OrderInput) (OrderResult, error) {
+  ctx = workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+    WorkflowID: "ship-" + input.UserID,
+  })
+
+  shipment, err := ShipOrder.ExecuteChild(ctx, ShipInput{UserID: input.UserID}).Await(ctx)
+  if err != nil {
+    return OrderResult{}, err
+  }
+
+  return OrderResult{TrackingID: shipment.TrackingID}, nil
+})
+```
+
+`ExecuteChild` starts a run of the workflow as a child of the calling one, with the
+options on the context, as an activity's are: its workflow ID, its task queue, the
+parent's when unset, its timeouts and its `ParentClosePolicy`. That policy terminates
+the child when the parent closes, by continuing as new too, unless it says otherwise.
+A parent that does not await a child's result waits for its start with `AwaitStarted`
+before it returns or continues as new, or the child may never start. A child on a task
+queue of its Pinned parent's Worker Deployment runs on the parent's version.
+
+#### Continuing as new
+
+```go
+worker.RegisterWorkflow(SyncCatalog, func(ctx workflow.Context, input SyncInput) (temporal.NoResult, error) {
+  for {
+    // One page of work, after input.Cursor.
+
+    info := workflow.GetInfo(ctx)
+    if info.GetContinueAsNewSuggested() || info.GetTargetWorkerDeploymentVersionChanged() {
+      // The handlers of the signals and updates under way finish first: the next
+      // run starts with nothing of this one but its input.
+      if err := workflow.Await(ctx, func() bool { return workflow.AllHandlersFinished(ctx) }); err != nil {
+        return temporal.NoResult{}, err
+      }
+
+      return temporal.NoResult{}, SyncCatalog.ContinueAsNew(ctx, workflow.ContinueAsNewErrorOptions{
+        InitialVersioningBehavior: workflow.ContinueAsNewVersioningBehaviorAutoUpgrade,
+      }, input)
+    }
+  }
+})
+```
+
+`ContinueAsNew` returns the error that ends the run and starts a new one of the same
+workflow with the input given, under the same workflow ID and with a history of its
+own. Return it as it is: the SDK reads only the outermost error, and wrapped, it fails
+the run. Continue as new when the server suggests it, as the history grows, rather
+than after a count of your own.
+
+Under [Worker Versioning](#worker-versioning), a Pinned run continues on its version,
+unless `InitialVersioningBehavior` is `ContinueAsNewVersioningBehaviorAutoUpgrade`,
+which starts the next run on the version that is current. With
+`GetTargetWorkerDeploymentVersionChanged`, that is how a long Pinned workflow moves to
+new code without a patch. The SDK marks the option as experimental.
+
+## Worker Versioning
+
+[Worker Versioning](https://docs.temporal.io/production-deployment/worker-deployments/worker-versioning)
+runs each workflow on the version of the code it is meant for, so that a deploy changes
+no running workflow's code under it. A versioned worker belongs to a Worker Deployment,
+the service, and runs one version of it, its Build ID. The server sends new workflows to
+the deployment's current version, and each workflow then keeps it or moves on as its
+versioning behavior says:
+
+- **Pinned**: the run finishes on the version it started on, so a change to the
+  workflow's code never needs a patch.
+- **AutoUpgrade**: the run moves to each new current version, so a change to the
+  workflow's code needs `workflow.GetVersion`, as an unversioned workflow's does.
+
+```go
+_, worker, err := temporal.New(ctx, svc, temporal.ConfigWorker{
+  Client: temporal.ConfigClient{
+    Address: "127.0.0.1:7233",
+  },
+  TaskQueue: "orders",
+  Versioning: temporal.ConfigVersioning{
+    Enabled:        true,
+    DeploymentName: os.Getenv("TEMPORAL_DEPLOYMENT_NAME"),
+    BuildID:        os.Getenv("TEMPORAL_WORKER_BUILD_ID"),
+  },
+})
+if err != nil {
+  return err
+}
+
+worker.RegisterWorkflow(ProcessOrder, processOrder,
+  temporal.WithVersioningBehavior(workflow.VersioningBehaviorPinned))
+```
+
+Which behavior a workflow takes, as Temporal recommends:
+
+| The workflow | Its behavior |
+|---|---|
+| Finishes before the next deploy | Pinned |
+| Runs across deploys, and continues as new | Pinned, moving to the current version as it continues as new ([Continuing as new](#continuing-as-new)) |
+| Runs across deploys, and never continues as new | AutoUpgrade, with `workflow.GetVersion` around every change |
+
+Leave `ConfigVersioning.DefaultBehavior` unspecified, so that every workflow declares
+its own: a versioned worker panics registering one that does not, as the SDK does. An
+unversioned worker ignores the behavior, so the same registrations run versioned in
+production and unversioned where nothing manages versions, as on a developer's
+machine.
+
+Every worker of a service uses the same `DeploymentName`, one serving activities alone
+on a task queue of its own included: a Pinned workflow's activities then run on its
+version too.
+
+### Deploying versioned workers
+
+The worker does not make its version current. Temporal's CLI or API does
+(`temporal worker deployment set-current-version`), or on Kubernetes Temporal's
+[Worker Controller](https://docs.temporal.io/production-deployment/worker-deployments/kubernetes-controller),
+which runs each version as a Deployment of its own, makes it current once its workers
+poll, retires the previous version once its Pinned workflows have closed, and hands
+the deployment name and the Build ID to the pods as `TEMPORAL_DEPLOYMENT_NAME` and
+`TEMPORAL_WORKER_BUILD_ID`. Until a version is current, new workflows go to unversioned
+workers. A rolling update, which replaces a version's workers in place, does not work:
+the Pinned workflows of the version it replaces are left without a worker.
+
+A workflow started with `client.StartWorkflowOptions.EnableEagerStart` runs on the
+starting process's own worker, whatever version is current: leave it off when the
+workers are versioned. A schedule starts its workflows on the current version, and
+`client.StartWorkflowOptions.VersioningOverride` pins one run to a version of your
+choosing, as testing a version before it is current does.
+
+### Work done once per version
+
+```go
+worker.OnCurrent(func(ctx context.Context) error {
+  return c.CreateSchedule(ctx, ProcessOrder, temporal.ScheduleOptions{
+    TaskQueue:       "orders",
+    CronExpressions: []string{"0 1 * * *"},
+  }, OrderInput{UserID: "usr_system"})
+})
+```
+
+Work a service does once per version rather than on every startup goes in
+`Worker.OnCurrent`. Its functions run once the worker's version is current, and again
+each time it becomes current anew, as after a rollback to it. An unversioned worker
+runs them once, as soon as it polls. A function that fails is logged and run again
+after the next check, every 15 seconds, for as long as the version is current, so each
+must be safe to run again. That is where a versioned service brings its schedules in
+line with the code: done at every startup, a replica of an earlier version that
+restarts while that version drains would put each schedule back to what the earlier
+code asked for.
+
+[Describing a task queue](#describing-a-task-queue) tells which version each worker
+runs and which one is current.
 
 ## Event propagation
 
@@ -706,7 +912,8 @@ When the Service stops, the worker stops polling and waits up to
 `ConfigWorker.StopTimeout` for the activities it is running to finish. Activities
 still running after that are cancelled, and Temporal retries them on another worker
 according to their retry policy. Workflow tasks are not lost: their state is in
-history, and another worker picks them up.
+history, and another worker picks them up. A function `Worker.OnCurrent` runs has its
+context cancelled first, and is waited for within the same budget.
 
 `StopTimeout` is spent inside the Service's `ShutdownTimeout`, which all
 integrations share and which keeps part of itself for flushing telemetry — with the

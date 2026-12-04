@@ -34,6 +34,10 @@ var errWorkerNotRunning = errors.New("worker is not running")
 type serverConnection struct {
 	worker worker.Worker
 
+	// current runs the functions Worker.OnCurrent registered, once the worker polls.
+	// It is nil for a serverConnection built without it, which runs none.
+	current *currentWatch
+
 	// stopping is closed by Stop. It is what Start blocks on once the worker
 	// polls, since the worker's own Start returns immediately.
 	stopping chan struct{}
@@ -102,6 +106,8 @@ func (conn *serverConnection) start() error {
 	}
 
 	conn.running.Store(true)
+	conn.current.start()
+
 	return nil
 }
 
@@ -130,7 +136,7 @@ func (conn *serverConnection) Stop(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		conn.stop()
+		conn.stop(ctx)
 	}()
 
 	select {
@@ -143,8 +149,10 @@ func (conn *serverConnection) Stop(ctx context.Context) error {
 	}
 }
 
-// stop releases Start and stops the worker if it was started.
-func (conn *serverConnection) stop() {
+// stop releases Start and stops the worker if it was started, along with the
+// functions Worker.OnCurrent registered: they are told to stop before the worker
+// is, and waited for within ctx after it, so that neither holds the other.
+func (conn *serverConnection) stop(ctx context.Context) {
 	conn.mu.Lock()
 	if conn.stopped {
 		conn.mu.Unlock()
@@ -157,11 +165,15 @@ func (conn *serverConnection) stop() {
 	close(conn.stopping)
 	conn.mu.Unlock()
 
+	conn.current.close()
+
 	// Outside the lock: the worker's Stop waits for running activities, and
 	// nothing else needs the lock by now — a Start arriving later sees stopped.
 	if started {
 		conn.worker.Stop()
 	}
+
+	conn.current.wait(ctx)
 }
 
 // fail records a fatal error the worker stopped on, which ends Start. The SDK

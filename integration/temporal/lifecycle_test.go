@@ -314,9 +314,34 @@ func TestWorkerOptions(t *testing.T) {
 	assert.True(t, opts.DisableWorkflowWorker)
 	assert.NotNil(t, opts.OnFatalError)
 	assert.Nil(t, opts.SysInfoProvider, "system information is opt-in")
+	assert.True(t, opts.DisableRegistrationAliasing, "every registration is by name, so none is reached by its function")
+	assert.Zero(t, opts.DeploymentOptions, "versioning is opt-in")
 
 	require.Len(t, opts.Interceptors, 1)
 	assert.IsType(t, &recoverInterceptor{}, opts.Interceptors[0], "an activity that panics is recovered")
+}
+
+// A versioned worker hands the SDK its deployment version, and the default behavior
+// of the workflows registered without one.
+func TestWorkerOptions_Versioning(t *testing.T) {
+	cfg := ConfigWorker{
+		TaskQueue: "orders",
+		Versioning: ConfigVersioning{
+			Enabled:         true,
+			DeploymentName:  "orders",
+			BuildID:         "v2",
+			DefaultBehavior: workflow.VersioningBehaviorAutoUpgrade,
+		},
+	}
+	require.NoError(t, cfg.sanitize())
+
+	opts := workerOptions(&cfg, newServerConnection(), nil)
+
+	assert.Equal(t, worker.DeploymentOptions{
+		UseVersioning:             true,
+		Version:                   worker.WorkerDeploymentVersion{DeploymentName: "orders", BuildID: "v2"},
+		DefaultVersioningBehavior: workflow.VersioningBehaviorAutoUpgrade,
+	}, opts.DeploymentOptions)
 }
 
 // A concurrency limit left unset is handed to the SDK as zero, which it reads as

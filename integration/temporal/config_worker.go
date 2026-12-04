@@ -38,6 +38,14 @@ type ConfigWorker struct {
 	// Required.
 	TaskQueue string `json:"task_queue"`
 
+	// Versioning opts the worker into Worker Versioning, and names the Worker
+	// Deployment and the Build ID it runs. See ConfigVersioning.
+	//
+	// Default:
+	//
+	//   unversioned
+	Versioning ConfigVersioning `json:"versioning"`
+
 	// MaxConcurrentActivities is how many activities the worker runs at once. An
 	// activity task is polled only while one of that many slots is free, so the
 	// limit is also what bounds the memory, the connections and the upstream
@@ -99,7 +107,9 @@ type ConfigWorker struct {
 
 	// EnableSessionWorker enables the session worker, which is required for
 	// workflows that use sessions for stateful activity routing. Only enable this
-	// when workflows explicitly need sessions, as it consumes extra resources.
+	// when workflows explicitly need sessions, as it consumes extra resources. It
+	// cannot be combined with Versioning, which the SDK does not support for
+	// sessions.
 	//
 	// Default:
 	//
@@ -196,6 +206,15 @@ func (cfg *ConfigWorker) sanitize() error {
 			Path:    []any{"config", "task_queue_activities_per_second"},
 		})
 	}
+
+	if cfg.EnableSessionWorker && cfg.Versioning.Enabled {
+		entries = append(entries, errorstack.Entry{
+			Message: "Must be false when versioning is enabled",
+			Path:    []any{"config", "enable_session_worker"},
+		})
+	}
+
+	entries = append(entries, cfg.Versioning.validate()...)
 
 	switch {
 	case cfg.StopTimeout < 0:
