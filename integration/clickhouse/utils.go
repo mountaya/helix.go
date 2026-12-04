@@ -85,10 +85,10 @@ type structInfo struct {
 	columns []string
 	indexes [][]int
 
-	// suffix is everything of the INSERT statement after the table:
-	// " (`a`, `b`) VALUES (?, ?)". It is cached here rather than the whole
-	// statement per type and table, because the table is a runtime string and a
-	// cache keyed on it grows with every distinct table a caller ever names.
+	// suffix is everything of the INSERT statement after the table: the columns,
+	// asyncInsertSettings, and the placeholders. It is cached here rather than the
+	// whole statement per type and table, because the table is a runtime string
+	// and a cache keyed on it grows with every distinct table a caller ever names.
 	suffix string
 }
 
@@ -176,13 +176,21 @@ func promotesExported(t reflect.Type) bool {
 	return false
 }
 
-// buildInsertSuffix returns the part of an INSERT statement that follows the
-// table: " (`col1`, `col2`) VALUES (?, ?)". Column names are quoted with
-// quoteColumn, so tag values holding reserved words or unusual characters still
-// produce valid SQL, and no tag value can produce anything but a column name.
+// asyncInsertSettings makes the server run the INSERT as an async insert, and
+// answer once it has buffered the row rather than once it has flushed it. They
+// are written into the statement rather than passed with clickhouse.WithSettings,
+// which would replace whatever settings the caller put on the context.
+const asyncInsertSettings = " SETTINGS async_insert = 1, wait_for_async_insert = 0"
+
+// buildInsertSuffix returns the part of an async INSERT statement that follows
+// the table:
+// " (`col1`, `col2`) SETTINGS async_insert = 1, wait_for_async_insert = 0 VALUES (?, ?)".
+// Column names are quoted with quoteColumn, so tag values holding reserved words
+// or unusual characters still produce valid SQL, and no tag value can produce
+// anything but a column name.
 func buildInsertSuffix(columns []string) string {
 	var b strings.Builder
-	b.Grow(16 + len(columns)*8)
+	b.Grow(16 + len(asyncInsertSettings) + len(columns)*8)
 	b.WriteString(" (")
 
 	for i, c := range columns {
@@ -193,7 +201,9 @@ func buildInsertSuffix(columns []string) string {
 		b.WriteString(quoteColumn(c))
 	}
 
-	b.WriteString(") VALUES (")
+	b.WriteString(")")
+	b.WriteString(asyncInsertSettings)
+	b.WriteString(" VALUES (")
 
 	for i := range columns {
 		if i > 0 {

@@ -7,7 +7,7 @@ import (
 	"github.com/mountaya/helix.go/internal/cloudprovider"
 
 	"go.opentelemetry.io/otel/attribute"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 // unknown holds some details about the service currently running and implements the

@@ -21,6 +21,11 @@ type routeOptions struct {
 	// value, means the route runs without a deadline.
 	timeout time.Duration
 
+	// openTimeout bounds the open of a stream: what the route runs before its
+	// handler. Zero, like any non-positive value, means the route is no stream.
+	// See WithStream.
+	openTimeout time.Duration
+
 	// redactPath keeps the route's concrete paths out of its telemetry. See
 	// WithRedactedPath.
 	redactPath bool
@@ -44,15 +49,47 @@ type routeOptions struct {
 func WithTimeout(d time.Duration) RouteOption {
 	return func(o *routeOptions) {
 		o.timeout = d
+		o.openTimeout = 0
 	}
 }
 
 // WithoutTimeout waives Config.RequestTimeout for a route whose response is
 // long-lived by design — server-sent events, long polling — where a deadline would
 // sever a healthy stream rather than catch a stuck handler.
+//
+// Nothing of the route is bounded then, the middlewares passed WithPreValidation
+// included. A stream that authenticates its caller wants WithStream instead.
 func WithoutTimeout() RouteOption {
 	return func(o *routeOptions) {
 		o.timeout = 0
+		o.openTimeout = 0
+	}
+}
+
+// WithStream registers a route whose response is long-lived by design —
+// server-sent events, long polling — and bounds its open rather than its whole
+// response. What the route runs before its handler, the middlewares passed
+// WithPreValidation and the validation of its request, runs under open, in place
+// of Config.RequestTimeout. The handler runs under no deadline, for as long as its
+// request lasts: its context keeps every value set ahead of it, and ends when the
+// request does, when the client leaves or the server stops, with the request's
+// own cause.
+//
+// It is what a stream that authenticates its caller wants. Under WithoutTimeout a
+// credential read from a store that has stopped answering holds the request, and
+// its client, for as long as the client waits; under WithStream the read is
+// cancelled once open is spent, and the middleware that made it answers, as a
+// handler answers a spent budget:
+//
+//	api.GET("/events", events, rest.WithStream(5*time.Second), rest.WithPreValidation(authenticate))
+//
+// A handler reached after open is spent still runs: every layer ahead of it let
+// the request through. A non-positive open waives the bound, as WithoutTimeout
+// does.
+func WithStream(open time.Duration) RouteOption {
+	return func(o *routeOptions) {
+		o.timeout = 0
+		o.openTimeout = open
 	}
 }
 
@@ -85,8 +122,8 @@ func WithRedactedPath() RouteOption {
 //
 //	api.POST("/things", createThing, rest.WithPreValidation(authenticate))
 //
-// The middlewares run under the route's budget, and ParamsFromContext answers in
-// them. A response one of them writes is validated against the description like
+// The middlewares run under the route's budget, or a stream's open (WithStream),
+// and ParamsFromContext answers in them. A response one of them writes is validated against the description like
 // the handler's own. Without OpenAPI validation, they simply run ahead of the
 // handler.
 func WithPreValidation(mw ...func(http.Handler) http.Handler) RouteOption {

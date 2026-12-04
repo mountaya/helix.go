@@ -50,6 +50,10 @@ type Config struct {
 	// commands written to it, beyond which the connection is considered dead and
 	// closed. It does not apply to blocking commands. Zero leaves the driver's
 	// default, 10 seconds.
+	//
+	// It does not bound a command: one that only reads is sent again on another
+	// connection, until it succeeds or its context is done. Only the context a
+	// method is given bounds the method.
 	WriteTimeout time.Duration `json:"write_timeout"`
 
 	// RecordKeys records the names a command is given — keys, key patterns,

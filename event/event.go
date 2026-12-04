@@ -63,17 +63,6 @@ type Event struct {
 	Subscriptions  []Subscription    `json:"subscriptions,omitempty"   baggage:"subscriptions"`
 }
 
-// BoolPtr returns a pointer to the given bool value. This is a convenience helper
-// for setting Event.IsAnonymous.
-//
-// Deprecated: Use new(v), which takes an expression since Go 1.26. Running
-// go fix rewrites every call.
-//
-//go:fix inline
-func BoolPtr(v bool) *bool {
-	return new(v)
-}
-
 // App holds the details about the client application executing the event.
 type App struct {
 	Name    string `json:"name,omitempty"     baggage:"name"`

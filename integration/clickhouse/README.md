@@ -35,8 +35,11 @@ $ go get github.com/mountaya/helix.go/integration/clickhouse
   handshake, whatever the call's `ctx` says (see [Timeouts](#timeouts)).
   Default: `30s`.
 - `ReadTimeout` (`time.Duration`) — How long a statement whose `ctx` has no
-  deadline may wait on the server's answer, from the first read to the last. A
-  context deadline on a call takes precedence. Default: `5m`.
+  deadline may wait on the server between two blocks of its answer. It starts
+  over with every block, so it bounds a server gone silent rather than a whole
+  result, and time spent reading rows does not count against it. A context
+  deadline on a call takes precedence, and bounds the whole statement.
+  Default: `5m`.
 - `MaxOpenConns` (`int`) — Connections the pool holds open at once, idle and
   acquired together. Default: `MaxIdleConns + 5`.
 - `MaxIdleConns` (`int`) — Connections the pool keeps open while unused.

@@ -8,7 +8,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/baggage"
-	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.45.0"
 )
 
 // maxBaggageBytes is the total budget a W3C `baggage` header is allowed to use,
@@ -36,7 +36,7 @@ var errBaggageTooLarge = errors.New("event: propagated baggage exceeds the 8192-
 // on span.IsRecording to avoid the work when nothing is sampling.
 //
 // Keys follow the OpenTelemetry semantic conventions where one exists
-// (enduser.id, user_agent.original, client.address) and fall back to the
+// (user.id, user_agent.original, client.address) and fall back to the
 // "event.*" namespace otherwise.
 func (e Event) AppendAttrs(dst []attribute.KeyValue) []attribute.KeyValue {
 
@@ -52,7 +52,7 @@ func (e Event) AppendAttrs(dst []attribute.KeyValue) []attribute.KeyValue {
 	dst = appendStr(dst, "event.name", e.Name)
 
 	// Semantic conventions, so that backends light up their built-in views.
-	dst = appendStr(dst, string(semconv.EnduserIDKey), e.UserID)
+	dst = appendStr(dst, string(semconv.UserIDKey), e.UserID)
 	dst = appendStr(dst, string(semconv.UserAgentOriginalKey), e.UserAgent)
 	dst = appendStr(dst, string(semconv.ClientAddressKey), e.IP)
 

@@ -8,27 +8,6 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func TestBoolPtr(t *testing.T) {
-	t.Run("true", func(t *testing.T) {
-		p := BoolPtr(true)
-		assert.NotNil(t, p)
-		assert.True(t, *p)
-	})
-
-	t.Run("false", func(t *testing.T) {
-		p := BoolPtr(false)
-		assert.NotNil(t, p)
-		assert.False(t, *p)
-	})
-
-	t.Run("returns different pointers", func(t *testing.T) {
-		p1 := BoolPtr(true)
-		p2 := BoolPtr(true)
-		assert.NotSame(t, p1, p2)
-		assert.Equal(t, *p1, *p2)
-	})
-}
-
 func TestEvent_ZeroValue(t *testing.T) {
 	var e Event
 

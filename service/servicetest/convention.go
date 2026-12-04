@@ -15,7 +15,7 @@ import (
 //
 // See event.Event.AppendAttrs.
 var sharedKeys = map[string]bool{
-	"enduser.id":          true,
+	"user.id":             true,
 	"user_agent.original": true,
 	"client.address":      true,
 }
@@ -46,6 +46,7 @@ var foreignNamespaces = map[string]bool{
 	"exception":  true,
 	"user_agent": true,
 	"enduser":    true,
+	"user":       true,
 	"otel":       true,
 	"telemetry":  true,
 }

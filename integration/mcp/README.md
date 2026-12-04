@@ -530,7 +530,7 @@ Attributes of the HTTP span:
 - `mcp.request.size` (when the request declares its length)
 - `mcp.response.size`
 - the attributes of the request's `Event`, when one is in the request context
-  (`event.*`, `enduser.id`, `client.address`, `user_agent.original`)
+  (`event.*`, `user.id`, `client.address`, `user_agent.original`)
 
 Attributes of the MCP method span:
 - `mcp.name`

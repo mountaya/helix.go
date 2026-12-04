@@ -167,7 +167,7 @@ func TestReflectStructInfo_SkipsUnexportedEmbedPromotingNothing(t *testing.T) {
 func TestReflectStructInfo_QuotesUnusualColumns(t *testing.T) {
 	info, err := reflectStructInfo(reflect.TypeFor[testRowUnusualColumns]())
 	require.NoError(t, err)
-	assert.Equal(t, " (`n.a`, `a``b`, `a\\\\`) VALUES (?, ?, ?)", info.suffix)
+	assert.Equal(t, " (`n.a`, `a``b`, `a\\\\`) SETTINGS async_insert = 1, wait_for_async_insert = 0 VALUES (?, ?, ?)", info.suffix)
 }
 
 func TestReflectStructInfo_RejectsControlCharacterInColumn(t *testing.T) {
@@ -192,12 +192,12 @@ func TestReflectStructInfo_AllFieldsSkipped(t *testing.T) {
 
 func TestBuildInsertSuffix(t *testing.T) {
 	suffix := buildInsertSuffix([]string{"date", "path", "count"})
-	assert.Equal(t, " (`date`, `path`, `count`) VALUES (?, ?, ?)", suffix)
+	assert.Equal(t, " (`date`, `path`, `count`) SETTINGS async_insert = 1, wait_for_async_insert = 0 VALUES (?, ?, ?)", suffix)
 }
 
 func TestBuildInsertSuffix_SingleColumn(t *testing.T) {
 	suffix := buildInsertSuffix([]string{"id"})
-	assert.Equal(t, " (`id`) VALUES (?)", suffix)
+	assert.Equal(t, " (`id`) SETTINGS async_insert = 1, wait_for_async_insert = 0 VALUES (?)", suffix)
 }
 
 func TestPrepareAsyncInsert_Struct(t *testing.T) {
@@ -210,14 +210,14 @@ func TestPrepareAsyncInsert_Struct(t *testing.T) {
 
 	query, args, err := prepareAsyncInsert("events", row)
 	require.NoError(t, err)
-	assert.Equal(t, "INSERT INTO `events` (`date`, `path`, `count`) VALUES (?, ?, ?)", query)
+	assert.Equal(t, "INSERT INTO `events` (`date`, `path`, `count`) SETTINGS async_insert = 1, wait_for_async_insert = 0 VALUES (?, ?, ?)", query)
 	assert.Equal(t, []any{"2026-04-15", "/pricing", uint64(42)}, args)
 }
 
 func TestPrepareAsyncInsert_QualifiedTable(t *testing.T) {
 	query, _, err := prepareAsyncInsert("analytics.events", testRow{})
 	require.NoError(t, err)
-	assert.Equal(t, "INSERT INTO `analytics`.`events` (`date`, `path`, `count`) VALUES (?, ?, ?)", query)
+	assert.Equal(t, "INSERT INTO `analytics`.`events` (`date`, `path`, `count`) SETTINGS async_insert = 1, wait_for_async_insert = 0 VALUES (?, ?, ?)", query)
 }
 
 func TestPrepareAsyncInsert_RejectsInjectedTable(t *testing.T) {

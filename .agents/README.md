@@ -8,7 +8,7 @@ The agent setup of this repository, read by every coding agent.
 
 | Path | What it holds |
 | --- | --- |
-| `skills/` | Skills, linked one by one into `.claude/skills/`. |
+| `skills/` | Skills, read here by Codex and Cursor and linked one by one into `.claude/skills/` for Claude Code. |
 
 - **Own skills**, written for this repository: `effective-go`, `google-go-style`.
 - **Vendored skills**, third-party and pinned by `skills-lock.json`: none. Refresh them with `npx skills update`; never edit one in place without saying so here.

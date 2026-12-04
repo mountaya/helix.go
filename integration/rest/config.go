@@ -165,9 +165,10 @@ type Config struct {
 	// budget rides the request context, so every call derived from it is cancelled
 	// once it is spent, and the handler's own error path reports the failure.
 	//
-	// A route deviates from it with WithTimeout, or waives it with WithoutTimeout
-	// when its response is long-lived by design. Zero leaves every route unbounded
-	// unless it sets a budget of its own.
+	// A route deviates from it with WithTimeout, or, when its response is
+	// long-lived by design, bounds only its open with WithStream or waives it with
+	// WithoutTimeout. Zero leaves every route unbounded unless it sets a budget of
+	// its own.
 	//
 	// Default:
 	//

@@ -249,6 +249,31 @@ func TestServer(t *testing.T) {
 		}, 10*time.Second, 50*time.Millisecond)
 	})
 
+	// The server under test predates ClickHouse 26.2, so it runs an INSERT
+	// synchronously unless the statement asks otherwise. The settings the caller
+	// put on the context reach the server too: the async insert settings are the
+	// statement's own, and do not replace them.
+	t.Run("async insert runs as one on the server, keeping the caller's settings", func(t *testing.T) {
+		db, _ := connect(t, "buffered")
+
+		ctx := clickhouse.Context(t.Context(), clickhouse.WithSettings(clickhouse.Settings{
+			"log_comment": "caller",
+		}))
+		require.NoError(t, db.AsyncInsertStruct(ctx, "buffered", serverRow{ID: 1, Name: "one"}))
+		require.NoError(t, db.Exec(t.Context(), "SYSTEM FLUSH LOGS"))
+
+		var settings map[string]string
+		require.NoError(t, db.QueryRow(t.Context(),
+			"SELECT Settings FROM system.query_log"+
+				" WHERE type = 'QueryFinish' AND query_kind = 'Insert' AND has(tables, ?)"+
+				" ORDER BY event_time_microseconds DESC LIMIT 1",
+			cfg.Database+".buffered").Scan(&settings))
+
+		assert.Equal(t, "1", settings["async_insert"])
+		assert.Equal(t, "0", settings["wait_for_async_insert"])
+		assert.Equal(t, "caller", settings["log_comment"])
+	})
+
 	t.Run("query and query row", func(t *testing.T) {
 		db, rec := connect(t, "reads")
 		require.NoError(t, db.Exec(t.Context(), "INSERT INTO reads VALUES (1, 'one'), (2, 'two')"))

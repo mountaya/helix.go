@@ -59,7 +59,7 @@ func TestAssertConvention(t *testing.T) {
 			span: emit(t, "github.com/mountaya/helix.go", "REST: Request",
 				attribute.String("rest.route", "/things/:id"),
 				attribute.String("event.id", "evt_1"),
-				attribute.String("enduser.id", "usr_1"),
+				attribute.String("user.id", "usr_1"),
 				attribute.String("user_agent.original", "curl/8"),
 				attribute.String("client.address", "127.0.0.1"),
 			),

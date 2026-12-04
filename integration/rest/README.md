@@ -69,8 +69,8 @@ underlying routing semantics.
   Default: `0`, which is net/http's own `1 MiB`.
 - `RequestTimeout` (`time.Duration`) — Bounds how long any route may spend
   handling a request: the budget rides the request context. A route overrides it
-  with `rest.WithTimeout`, or waives it with `rest.WithoutTimeout`. Default: `0`
-  (no bound).
+  with `rest.WithTimeout`, waives it with `rest.WithoutTimeout`, or, for a stream,
+  bounds only its open with `rest.WithStream`. Default: `0` (no bound).
 - `ReadHeaderTimeout` (`time.Duration`) — Bounds how long a client may take to
   send its request headers. Default: `10s`.
 - `ReadTimeout` (`time.Duration`) — Bounds how long a client may take to send its
@@ -203,9 +203,18 @@ if err != nil {
 
 api.POST("/reports", generateReport, rest.WithTimeout(2*time.Minute))
 
-stream := api.Group("/stream", rest.WithoutTimeout())
-stream.GET("/events", events) // unbounded: a stream is long-lived by design
+stream := api.Group("/stream", rest.WithStream(5*time.Second))
+stream.GET("/events", events, rest.WithPreValidation(authenticate))
 ```
+
+`rest.WithStream(open)` is for a response that is long-lived by design, server-sent
+events or long polling. What the route runs before its handler, its
+`WithPreValidation` middlewares and the validation of its request, runs under
+`open`. The handler runs under no deadline, and its context ends when the request
+does: when the client leaves or the server stops. A credential read from a store
+that has stopped answering is cancelled once `open` is spent, and the middleware
+that made it answers. Under `rest.WithoutTimeout`, which bounds nothing of the
+route, the same read holds the request for as long as its client waits.
 
 `rest.WithRedactedPath()` keeps a route's concrete paths out of its telemetry, for
 a path that carries a credential or a one-time token: the span records the route

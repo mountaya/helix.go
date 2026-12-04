@@ -52,14 +52,14 @@ func TestStampEvent_StampsEntrySpanAndMergesBaggage(t *testing.T) {
 	// The full Event lands on the span, including the personal data, because a
 	// span stays inside the trace.
 	assert.Equal(t, "checkout", attrs["event.name"])
-	assert.Equal(t, "user_1", attrs["enduser.id"], "semconv key, not a bespoke one")
+	assert.Equal(t, "user_1", attrs["user.id"], "semconv key, not a bespoke one")
 	assert.Equal(t, "203.0.113.7", attrs["client.address"])
 
 	// Baggage crosses process boundaries, so it carries the allow-list only.
 	got := baggage.FromContext(ctx)
 	assert.Equal(t, "kept", got.Member("upstream.key").Value(), "upstream baggage must survive")
 	assert.Equal(t, "org_1", got.Member("event.organization_id").Value())
-	assert.Empty(t, got.Member("enduser.id").Value())
+	assert.Empty(t, got.Member("user.id").Value())
 	assert.Empty(t, got.Member("event.user_id").Value())
 	assert.Empty(t, got.Member("event.ip").Value())
 }

@@ -64,9 +64,6 @@ $ go get github.com/mountaya/helix.go/integration/postgres
   Default: `2 * time.Minute` for a pooled connection, the context alone for a
   `Listener`'s.
 - `TLS` (`integration.ConfigTLS`) — TLS settings. See [TLS](#tls).
-- `OnNotification` (`func(*pgconn.Notification)`) — **Deprecated**: use
-  [`Listen`](#listen--notify). Called when a pooled connection happens to read a
-  notification, which is only while it runs a statement.
 - `OnWrite` (`func(context.Context)`) — Called each time the database has durably
   kept something written through the pool, with the statement's context. See
   [Knowing what was written](#knowing-what-was-written). Default: none.

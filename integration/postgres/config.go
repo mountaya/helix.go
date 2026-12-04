@@ -6,8 +6,6 @@ import (
 
 	"github.com/mountaya/helix.go/errorstack"
 	"github.com/mountaya/helix.go/integration"
-
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Config is used to configure the PostgreSQL integration.
@@ -144,18 +142,6 @@ type Config struct {
 	// attempt TLS without verifying the certificate, then fall back to plaintext —
 	// is not used: a connection is either verified TLS or knowingly plaintext.
 	TLS integration.ConfigTLS `json:"tls"`
-
-	// OnNotification is called when a pooled connection reads a notification from
-	// the LISTEN/NOTIFY system.
-	//
-	// A pooled connection only reads from the server while it runs a statement,
-	// so a notification for a LISTEN issued through Exec is delivered late, on
-	// whichever request next uses that connection, or never.
-	//
-	// Deprecated: Use PostgreSQL.Listen, which holds a dedicated connection and
-	// delivers every notification as it arrives. OnNotification is never called
-	// for a Listener's notifications.
-	OnNotification func(notif *pgconn.Notification) `json:"-"`
 
 	// OnWrite, when set, is called each time the database has durably kept
 	// something written through the pool, with the context of the statement that

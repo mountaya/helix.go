@@ -2,7 +2,9 @@ package rest
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -141,6 +143,188 @@ func TestRoute_Budget_CancelsOnceHandlerReturns(t *testing.T) {
 	}, WithTimeout(time.Hour))
 
 	serve(api.Handler(), http.MethodGet, "/fast", nil)
+
+	require.NotNil(t, ctx)
+	assert.ErrorIs(t, ctx.Err(), context.Canceled)
+}
+
+// The three options that set a route's time are alternatives: the last one given
+// decides both the route's budget and whether it is a stream.
+func TestResolveRouteOptions_Stream(t *testing.T) {
+	testcases := []struct {
+		name    string
+		opts    []RouteOption
+		timeout time.Duration
+		open    time.Duration
+	}{
+		{
+			name:    "WithStream bounds the open and waives the config default",
+			opts:    []RouteOption{WithStream(5 * time.Second)},
+			timeout: 0,
+			open:    5 * time.Second,
+		},
+		{
+			name:    "WithTimeout after WithStream makes the route no stream",
+			opts:    []RouteOption{WithStream(5 * time.Second), WithTimeout(2 * time.Second)},
+			timeout: 2 * time.Second,
+			open:    0,
+		},
+		{
+			name:    "WithoutTimeout after WithStream bounds nothing",
+			opts:    []RouteOption{WithStream(5 * time.Second), WithoutTimeout()},
+			timeout: 0,
+			open:    0,
+		},
+		{
+			name:    "WithStream after WithTimeout makes the route a stream",
+			opts:    []RouteOption{WithTimeout(2 * time.Second), WithStream(5 * time.Second)},
+			timeout: 0,
+			open:    5 * time.Second,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &rest{config: &Config{RequestTimeout: 30 * time.Second}}
+
+			resolved := r.resolveRouteOptions(tc.opts)
+			assert.Equal(t, tc.timeout, resolved.timeout, "timeout")
+			assert.Equal(t, tc.open, resolved.openTimeout, "openTimeout")
+		})
+	}
+}
+
+// streamGiveUp is how long a test of WithStream waits on a context before it
+// gives up, far past any open these tests set, so a bound that never applies
+// fails the test rather than hangs it.
+const streamGiveUp = 5 * time.Second
+
+// waitFor waits for ctx to end, or gives up after streamGiveUp.
+func waitFor(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(streamGiveUp):
+	}
+}
+
+// A store that does not answer holds a stream's middleware for the open's bound
+// and no longer: the read is cancelled once it is spent, the middleware answers,
+// and the handler is never reached.
+func TestRoute_WithStream_BoundsWhatRunsAheadOfTheHandler(t *testing.T) {
+	api, _ := newTestREST(t, Config{})
+
+	var cause error
+	authenticate := func(http.Handler) http.Handler {
+		return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			waitFor(req.Context())
+			cause = context.Cause(req.Context())
+			rw.WriteHeader(http.StatusServiceUnavailable)
+		})
+	}
+
+	reached := false
+	api.GET("/events", func(http.ResponseWriter, *http.Request) {
+		reached = true
+	}, WithStream(20*time.Millisecond), WithPreValidation(authenticate))
+
+	started := time.Now()
+	rw := serve(api.Handler(), http.MethodGet, "/events", nil)
+
+	assert.ErrorIs(t, cause, context.DeadlineExceeded)
+	assert.Less(t, time.Since(started), streamGiveUp, "the open was never bounded")
+	assert.Equal(t, http.StatusServiceUnavailable, rw.Code)
+	assert.False(t, reached, "the handler ran behind a middleware that refused the request")
+}
+
+// streamValueKey is a value a middleware of these tests sets ahead of the handler.
+type streamValueKey struct{}
+
+// The handler of a stream runs long past its open's bound, under a context that
+// has not ended and carries no deadline, with every value set ahead of it, and
+// what it writes reaches the client.
+func TestRoute_WithStream_ReleasesTheHandler(t *testing.T) {
+	api, _ := newTestREST(t, Config{RequestTimeout: time.Hour})
+
+	authenticate := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			next.ServeHTTP(rw, req.WithContext(context.WithValue(req.Context(), streamValueKey{}, "caller")))
+		})
+	}
+
+	const open = 20 * time.Millisecond
+
+	var (
+		err         error
+		hasDeadline bool
+		id          string
+		caller      any
+	)
+	api.GET("/things/:id/events", func(rw http.ResponseWriter, req *http.Request) {
+		time.Sleep(5 * open)
+
+		err = req.Context().Err()
+		_, hasDeadline = req.Context().Deadline()
+		id, _ = ParamFromContext(req.Context(), "id")
+		caller = req.Context().Value(streamValueKey{})
+
+		rw.WriteHeader(http.StatusTeapot)
+	}, WithStream(open), WithPreValidation(authenticate))
+
+	rw := serve(api.Handler(), http.MethodGet, "/things/42/events", nil)
+
+	assert.Equal(t, http.StatusTeapot, rw.Code)
+	assert.NoError(t, err, "the handler's context ended with the open's bound")
+	assert.False(t, hasDeadline, "a stream's handler runs under no deadline")
+	assert.Equal(t, "42", id, "the route's parameters")
+	assert.Equal(t, "caller", caller, "a value a middleware set ahead of the handler")
+}
+
+// A stream's handler is told when its request ends, with the request's own cause,
+// as the server ends it when the client leaves or the service stops.
+func TestRoute_WithStream_HandlerEndsWithItsRequest(t *testing.T) {
+	api, _ := newTestREST(t, Config{})
+
+	waiting := make(chan struct{})
+	var cause error
+	api.GET("/events", func(_ http.ResponseWriter, req *http.Request) {
+		close(waiting)
+		waitFor(req.Context())
+		cause = context.Cause(req.Context())
+	}, WithStream(time.Second))
+
+	left := errors.New("the client left")
+	ctx, leave := context.WithCancelCause(t.Context())
+	t.Cleanup(func() { leave(nil) })
+
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		api.Handler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, "/events", nil))
+	}()
+
+	select {
+	case <-waiting:
+	case <-time.After(streamGiveUp):
+		t.Fatal("the handler was never reached")
+	}
+
+	leave(left)
+	<-served
+
+	assert.ErrorIs(t, cause, left)
+}
+
+// The context a stream's handler is released to ends once the handler returns, as
+// a route's budget does.
+func TestRoute_WithStream_EndsOnceHandlerReturns(t *testing.T) {
+	api, _ := newTestREST(t, Config{})
+
+	var ctx context.Context
+	api.GET("/events", func(_ http.ResponseWriter, req *http.Request) {
+		ctx = req.Context()
+	}, WithStream(time.Hour))
+
+	serve(api.Handler(), http.MethodGet, "/events", nil)
 
 	require.NotNil(t, ctx)
 	assert.ErrorIs(t, ctx.Err(), context.Canceled)

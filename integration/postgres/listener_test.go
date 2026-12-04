@@ -103,28 +103,6 @@ func TestListen(t *testing.T) {
 	})
 }
 
-// TestListen_WithOnNotification is the regression guard for the callback the
-// pool's connections are configured with: pgx does not buffer notifications for
-// WaitForNotification on a connection that has one, so the Listener's dedicated
-// connection must be made without it, or every wait returns nothing.
-func TestListen_WithOnNotification(t *testing.T) {
-	cfg := testDatabase(t)
-	cfg.OnNotification = func(*pgconn.Notification) {}
-
-	db, _ := connectListening(t, cfg)
-
-	l, err := db.Listen(t.Context(), "events")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = l.Close(context.Background()) })
-
-	notify(t, db, "events", "payload")
-
-	notif, err := nextNotification(t, l)
-	require.NoError(t, err)
-	require.NotNil(t, notif)
-	assert.Equal(t, "payload", notif.Payload)
-}
-
 func TestListen_Validation(t *testing.T) {
 	db, _ := connectListening(t, testDatabase(t))
 

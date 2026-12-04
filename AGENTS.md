@@ -48,3 +48,9 @@ builds CI performs.
   with every consumer; change them deliberately and say so in the release notes.
 - **Git is read-only for an agent.** `git diff`, `log`, `show`, `status` and `blame` only. A
   person commits, tags and releases.
+
+## Review
+
+`REVIEW.md` says what a failure looks like in this library: read it before you review a diff,
+your own included. Before you report a change done, `mise run lint` passes and so do the tests
+of every module the change reaches.

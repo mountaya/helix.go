@@ -172,14 +172,6 @@ func Connect(ctx context.Context, svc *service.Service, cfg Config) (PostgreSQL,
 
 	opts.ConnConfig.Tracer = &tracer{inst: inst, onWrite: cfg.OnWrite}
 
-	// Wrap the notification callback so end-users never reach the underlying pgx
-	// connection the driver hands it.
-	if cfg.OnNotification != nil {
-		opts.ConnConfig.OnNotification = func(_ *pgconn.PgConn, notif *pgconn.Notification) {
-			cfg.OnNotification(notif)
-		}
-	}
-
 	client, err := pgxpool.NewWithConfig(ctx, opts)
 	if err != nil {
 		return nil, unavailable(err)
@@ -331,11 +323,8 @@ func (conn *connection) Listen(ctx context.Context, channels ...string) (Listene
 	}
 
 	// The pool's configuration is a copy, so the dedicated connection gets the
-	// same server, credentials, TLS and tracer without touching the pool. It does
-	// not get the OnNotification callback: pgx only buffers notifications for
-	// WaitForNotification on a connection that has none.
+	// same server, credentials, TLS and tracer without touching the pool.
 	connConfig := conn.client.Config().ConnConfig
-	connConfig.OnNotification = nil
 
 	ctx = withOperation(ctx, "Listen")
 

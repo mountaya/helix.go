@@ -41,7 +41,9 @@ $ go get github.com/mountaya/helix.go/integration/valkey
   seconds.
 - `WriteTimeout` (`time.Duration`) — Bounds how long a connection waits for the
   server to answer the commands written to it, beyond which it is considered dead
-  and closed. Blocking commands are exempt. Default: the driver's, 10 seconds.
+  and closed. Blocking commands are exempt. It does not bound a read, which is
+  retried on another connection: see [Deadlines and retries](#deadlines-and-retries).
+  Default: the driver's, 10 seconds.
 - `RecordKeys` (`bool`) — Records the keys, key patterns, stream and channel names
   a command is given on its span. See [Traces](#traces). Default: `false`.
 - `TLS` (`integration.ConfigTLS`) — TLS settings. See [TLS](#tls).
@@ -121,6 +123,19 @@ On every error, whatever `Connect` opened is closed again.
 
 Every method is safe for concurrent use. Concurrent commands are pipelined on a
 few shared connections.
+
+### Deadlines and retries
+
+Every method runs under the `ctx` it is given, and once the server cannot be
+reached, under nothing else. A command that only reads (`Get`, `Exists`, a scan and
+the like) is sent again when its connection fails, or while the server is still
+loading its data, after a pause that grows to a second, until it succeeds or `ctx`
+is done. A command that writes is not: it fails at the first error.
+
+A `ctx` with no deadline therefore keeps a read retrying for as long as the server
+is unreachable, and holds its caller as long. Give every call a deadline: the one
+of the request it serves, or one of its own. `WriteTimeout` closes a connection the
+server stops answering, but does not end a read retried on the next one.
 
 ### Get / Set
 

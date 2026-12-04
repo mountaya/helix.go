@@ -83,8 +83,8 @@ type Router interface {
 	// Group returns a Router registering its routes under prefix, with opts
 	// applied to each of them before the route's own. Groups nest.
 	//
-	//	stream := api.Group("/stream", rest.WithoutTimeout())
-	//	stream.GET("/events", handler) // GET /stream/events, unbounded
+	//	stream := api.Group("/stream", rest.WithStream(5*time.Second))
+	//	stream.GET("/events", handler) // GET /stream/events: its open bounded, its stream not
 	Group(prefix string, opts ...RouteOption) Router
 }
 

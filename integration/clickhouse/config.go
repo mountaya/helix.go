@@ -63,8 +63,11 @@ type Config struct {
 	DialTimeout time.Duration `json:"dial_timeout"`
 
 	// ReadTimeout bounds how long a statement whose context has no deadline may
-	// wait on the server's answer, from the first read to the last. A context
-	// deadline on a call takes precedence.
+	// wait on the server between two parts of its answer: for the first block of
+	// a result, and then for each next one. It starts over with every block, so
+	// it bounds a server gone silent rather than a whole result, and time the
+	// caller spends reading rows does not count against it. A context deadline on
+	// a call takes precedence, and bounds the whole statement.
 	//
 	// Default:
 	//

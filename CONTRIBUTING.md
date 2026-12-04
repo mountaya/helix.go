@@ -157,7 +157,7 @@ Any coding agent is welcome here. `AGENTS.md` is the entry point for all of them
 | --- | --- |
 | Claude Code | `CLAUDE.md`, which imports `AGENTS.md`; skills under `.claude/skills/` |
 | Codex | `AGENTS.md`, `.agents/skills/` |
-| Cursor | `AGENTS.md` |
+| Cursor | `AGENTS.md`, `.agents/skills/` |
 | Any other | `AGENTS.md` and `.agents/` |
 
 Nothing else is needed: no plugin, no MCP server, no account. Personal agent settings go in `.claude/settings.local.json`, which is never committed.

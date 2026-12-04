@@ -145,6 +145,10 @@ func (g routes) options(opts []RouteOption) []RouteOption {
 // for ParamsFromContext to find.
 type paramsKey struct{}
 
+// streamKey is the context key a stream's request context is stored under, ahead
+// of its open's bound, for releaseStream to run the handler under. See WithStream.
+type streamKey struct{}
+
 // route adapts an application handler to the underlying router, under the policy
 // its route resolved to. Once the route has matched, a request runs through, from
 // the outside in: its path parameters put in its context, its budget, the
@@ -161,12 +165,24 @@ type paramsKey struct{}
 // wraps the whole router and therefore runs before any route has matched, where
 // only the concrete request path is known — recognising a route there would mean
 // maintaining a second copy of the routing table.
+//
+// A stream's budget is its open (WithStream): the request's context is kept ahead
+// of it, and chain releases the handler to it.
 func (r *rest) route(handler http.Handler, opts routeOptions) bunrouter.HandlerFunc {
 	timeout := opts.timeout
+	stream := opts.openTimeout > 0
+	if stream {
+		timeout = opts.openTimeout
+	}
+
 	next := r.chain(handler, opts)
 
 	return func(rw http.ResponseWriter, req bunrouter.Request) error {
 		ctx := context.WithValue(req.Context(), paramsKey{}, req.Params())
+
+		if stream {
+			ctx = context.WithValue(ctx, streamKey{}, req.Context())
+		}
 
 		if timeout > 0 {
 			var cancel context.CancelFunc
@@ -181,7 +197,9 @@ func (r *rest) route(handler http.Handler, opts routeOptions) bunrouter.HandlerF
 
 // chain returns what a route runs once it has matched and its budget is set,
 // built once, at registration: the validation of its response, then the route's
-// preValidation in order, then the validation of its request, then handler.
+// preValidation in order, then the validation of its request, then handler. A
+// stream's handler is released from its open's bound (releaseStream), so all
+// that runs ahead of it is bounded and the handler is not.
 //
 // The validation is per route, and split in two around preValidation, so that a
 // middleware there refuses a request before the description has judged it or
@@ -190,6 +208,10 @@ func (r *rest) route(handler http.Handler, opts routeOptions) bunrouter.HandlerF
 // preValidation simply runs ahead of handler.
 func (r *rest) chain(handler http.Handler, opts routeOptions) http.Handler {
 	next := handler
+	if opts.openTimeout > 0 {
+		next = releaseStream(next)
+	}
+
 	if r.oapirouter != nil {
 		next = r.middlewareRequestValidation(next, opts.undeclaredQuery)
 	}
@@ -203,6 +225,31 @@ func (r *rest) chain(handler http.Handler, opts routeOptions) http.Handler {
 	}
 
 	return next
+}
+
+// releaseStream runs a stream's handler under its request's context rather than
+// its open's: the context keeps every value set ahead of the handler, the route's
+// parameters and whatever its middlewares added, and ends when the request ends,
+// with the request's cause, rather than when the open's bound is spent. It ends
+// too once the handler returns, as a route's budget does.
+func releaseStream(handler http.Handler) http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		request, ok := req.Context().Value(streamKey{}).(context.Context)
+		if !ok {
+			handler.ServeHTTP(rw, req)
+			return
+		}
+
+		ctx, cancel := context.WithCancelCause(context.WithoutCancel(req.Context()))
+		defer cancel(nil)
+
+		stop := context.AfterFunc(request, func() {
+			cancel(context.Cause(request))
+		})
+		defer stop()
+
+		handler.ServeHTTP(rw, req.WithContext(ctx))
+	})
 }
 
 // middlewareRoute names the request's span after the route the router matched,

@@ -454,11 +454,10 @@ func (conn *connection) AsyncInsertStruct(ctx context.Context, table string, val
 		return err
 	}
 
-	// WithAsync(false): the server buffers the row and we do not block waiting
-	// for the flush. This is the recommended async insert API as of
-	// clickhouse-go v2.
+	// The statement carries its own async insert settings: the server buffers the
+	// row, and answers without waiting for the flush.
 	prof := &profile{}
-	err = conn.client.Exec(queryContext(ctx, prof, clickhouse.WithAsync(false)), query, args...)
+	err = conn.client.Exec(queryContext(ctx, prof), query, args...)
 	prof.stamp(op.Span)
 	op.RecordError("failed to async insert struct", err)
 

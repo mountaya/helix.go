@@ -65,6 +65,50 @@ func TestRouter_MethodNotAllowedListsTheAllowedMethods(t *testing.T) {
 	}
 }
 
+// A route whose parameter is followed by more of its path is answered 405 too, not
+// the 404 the router alone gives it: the router drops the route it matched under
+// another method once a parameter is not the path's last segment. A path no route
+// matches, an empty parameter included, stays a 404.
+func TestRouter_MethodNotAllowedOnAParameterMidPath(t *testing.T) {
+	api, _ := newTestREST(t, Config{})
+
+	handler := func(rw http.ResponseWriter, req *http.Request) {}
+	api.GET("/things/:id/parts", handler)
+	api.DELETE("/things/:id/parts", handler)
+	api.POST("/things/:id/parts/:part/labels", handler)
+	api.PUT("/things/static/parts", handler)
+	api.GET("/files/:bucket/*path", handler)
+
+	testcases := []struct {
+		method string
+		target string
+		status int
+		allow  string
+	}{
+		{method: http.MethodPost, target: "/things/42/parts", status: http.StatusMethodNotAllowed, allow: "GET, HEAD, DELETE"},
+		{method: http.MethodGet, target: "/things/42/parts/7/labels", status: http.StatusMethodNotAllowed, allow: "POST"},
+		{method: http.MethodPost, target: "/things/static/parts", status: http.StatusMethodNotAllowed, allow: "PUT"},
+		{method: http.MethodGet, target: "/things/static/parts", status: http.StatusOK},
+		{method: http.MethodPost, target: "/files/b/a/c", status: http.StatusMethodNotAllowed, allow: "GET, HEAD"},
+		{method: http.MethodGet, target: "/things/42/parts", status: http.StatusOK},
+		{method: http.MethodPost, target: "/things/42/others", status: http.StatusNotFound},
+		{method: http.MethodPost, target: "/things//parts", status: http.StatusNotFound},
+		{method: http.MethodPost, target: "/things/42/parts/7", status: http.StatusNotFound},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
+			rw := serve(api.Handler(), tc.method, tc.target, nil)
+
+			assert.Equal(t, tc.status, rw.Code)
+			assert.Equal(t, tc.allow, rw.Header().Get("Allow"))
+			if tc.status == http.StatusMethodNotAllowed {
+				assert.JSONEq(t, `{"errors":[{"message":"Method is not allowed for this resource","extensions":{"code":"METHOD_NOT_ALLOWED"}}]}`, rw.Body.String())
+			}
+		})
+	}
+}
+
 // A GET route answers HEAD with its own handler, options included: net/http sends
 // what the handler set and drops what it wrote.
 func TestRouter_GETAnswersHEAD(t *testing.T) {
