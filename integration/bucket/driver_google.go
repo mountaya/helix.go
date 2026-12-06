@@ -6,7 +6,9 @@ import (
 	"crypto/x509"
 	"encoding/json/v2"
 	"encoding/pem"
+	"errors"
 	"io"
+	"net/http"
 	"net/url"
 	"regexp"
 
@@ -17,7 +19,9 @@ import (
 	"gocloud.dev/blob"
 	"gocloud.dev/blob/gcsblob"
 	"gocloud.dev/gcp"
+	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 )
 
@@ -136,10 +140,11 @@ func (d DriverGoogleCloud) attributes() []attribute.KeyValue {
 }
 
 // open opens the bucket through a Cloud Storage client built from d alone
-// (newStorageClient), and hands the client back for the connection to close:
-// a bucket leaves open the client it is given.
-func (d DriverGoogleCloud) open(ctx context.Context, bucket string) (*blob.Bucket, io.Closer, error) {
-	client, err := newStorageClient(ctx, d)
+// (newStorageClient), sending through transport when it is set, and hands the
+// client back for the connection to close: a bucket leaves open the client it is
+// given.
+func (d DriverGoogleCloud) open(ctx context.Context, bucket string, transport http.RoundTripper) (*blob.Bucket, io.Closer, error) {
+	client, err := newStorageClient(ctx, d, transport)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -154,6 +159,32 @@ func (d DriverGoogleCloud) open(ctx context.Context, bucket string) (*blob.Bucke
 	}
 
 	return b, client, nil
+}
+
+// rangeNotSatisfiable reports whether err is Cloud Storage answering 416 Range
+// Not Satisfiable, which it does for a range starting past the object's last
+// byte.
+func (DriverGoogleCloud) rangeNotSatisfiable(err error) bool {
+	apiErr, ok := errors.AsType[*googleapi.Error](err)
+	return ok && apiErr.Code == http.StatusRequestedRangeNotSatisfiable
+}
+
+// rangeIgnored reports false: the Cloud Storage library refuses a range starting
+// past the first byte that is answered with the whole object, before a reader
+// exists ("storage: partial request not satisfied").
+func (DriverGoogleCloud) rangeIgnored(*blob.Reader, int64) bool {
+	return false
+}
+
+// etag returns the entity tag Cloud Storage lists the object with, which it
+// lists bare.
+func (DriverGoogleCloud) etag(obj *blob.ListObject) string {
+	var attrs storage.ObjectAttrs
+	if !obj.As(&attrs) {
+		return ""
+	}
+
+	return quoteETag(attrs.Etag)
 }
 
 // newStorageClient returns the Cloud Storage client d describes, built from d and
@@ -175,15 +206,26 @@ func (d DriverGoogleCloud) open(ctx context.Context, bucket string) (*blob.Bucke
 //
 // The token source outlives Connect, renewing the token as it expires, so it is
 // built from a context Connect's cancellation does not reach.
-func newStorageClient(ctx context.Context, d DriverGoogleCloud) (*storage.Client, error) {
+//
+// A transport carries both halves: the requests to Cloud Storage, under the
+// authorizing client, and the exchange of the key for a token, which the token
+// source makes with the HTTP client its context names (oauth2.HTTPClient), and
+// with http.DefaultClient when it names none.
+func newStorageClient(ctx context.Context, d DriverGoogleCloud, transport http.RoundTripper) (*storage.Client, error) {
 	ctx = context.WithoutCancel(ctx)
+
+	base := gcp.DefaultTransport()
+	if transport != nil {
+		base = transport
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Transport: transport})
+	}
 
 	creds, err := google.CredentialsFromJSONWithType(ctx, []byte(d.CredentialsJSON), google.ServiceAccount, storage.ScopeReadWrite)
 	if err != nil {
 		return nil, err
 	}
 
-	hc, err := gcp.NewHTTPClient(gcp.DefaultTransport(), gcp.CredentialsTokenSource(creds))
+	hc, err := gcp.NewHTTPClient(base, gcp.CredentialsTokenSource(creds))
 	if err != nil {
 		return nil, err
 	}

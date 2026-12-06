@@ -3,6 +3,7 @@ package httpclient
 import (
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/mountaya/helix.go/service/servicetest"
@@ -91,4 +92,53 @@ func TestTelemetryGolden(t *testing.T) {
 		"httpclient.request.size",
 		"httpclient.response.size",
 	}, metrics)
+}
+
+// TestTelemetryGolden_Hedged pins what a hedged request emits: an attempt span
+// per attempt, the one cancelled included, under one operation that says how
+// many there were and what came of the hedge. See TestTelemetryGolden for what a
+// diff here means.
+func TestTelemetryGolden_Hedged(t *testing.T) {
+	var n atomic.Int64
+	stop := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if n.Add(1) == 1 {
+			hold(req.Context().Done(), stop)
+			return
+		}
+
+		_, _ = rw.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	defer close(stop)
+
+	svc, rec := servicetest.New(t)
+
+	client, err := Connect(t.Context(), svc, Config{
+		Name:       "golden",
+		Endpoints:  []string{srv.URL},
+		HedgeAfter: hedgeDelay,
+	})
+	require.NoError(t, err)
+
+	resp, err := client.Get(t.Context(), "/thing")
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	var got []string
+	for _, s := range servicetest.Summarize(rec.Spans()) {
+		got = append(got, s.String())
+	}
+
+	// The hedge's attempt ends first, as it answers; the attempt it duplicated is
+	// cancelled then, and ends with no response; the operation ends last.
+	want := []string{
+		"github.com/mountaya/helix.go | client | HTTP Client: GET / Attempt | httpclient.endpoint,httpclient.method,httpclient.name,httpclient.path,httpclient.request.size,httpclient.response.size,httpclient.status_code",
+		"github.com/mountaya/helix.go | client | HTTP Client: GET / Attempt | httpclient.endpoint,httpclient.method,httpclient.name,httpclient.path,httpclient.request.size",
+		"github.com/mountaya/helix.go | internal | HTTP Client: GET | httpclient.attempts,httpclient.endpoint,httpclient.hedge.answered,httpclient.hedge.sent,httpclient.name,httpclient.status_code",
+	}
+
+	assert.Equal(t, want, got)
+	servicetest.AssertConvention(t, rec.Spans())
 }

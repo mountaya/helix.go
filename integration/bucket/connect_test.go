@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -16,6 +18,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
 	"gocloud.dev/blob"
 	"gocloud.dev/blob/fileblob"
 )
@@ -473,4 +476,141 @@ func TestConnection_CloseReleasesOwned(t *testing.T) {
 		assertClosed(t, (*opened)[0])
 		assert.Equal(t, int32(1), owned.calls.Load())
 	})
+}
+
+// TestConnect_Optional pins Config.Optional for every cloud driver: Connect sends
+// no request, so a bucket refusing the credentials is attached all the same; the
+// Service stays ready without the bucket being listed; and an operation fails as
+// the driver fails it, recorded as the failure it is.
+//
+// The refusal is a 401, which every driver reports as a failure: the Cloud
+// Storage driver reads a 403 as a missing blob.
+func TestConnect_Optional(t *testing.T) {
+	for _, cloud := range cloudCases() {
+		t.Run(cloud.name, func(t *testing.T) {
+			store := cloud.fake(t)
+			store.status.Store(http.StatusUnauthorized)
+
+			cfg := cloud.config(t, store.URL)
+			cfg.Optional = true
+
+			svc, rec := servicetest.New(t)
+
+			b, err := Connect(t.Context(), svc, cfg)
+			require.NoError(t, err)
+			assert.Empty(t, store.requests("/"), "an optional Connect sent a request")
+
+			assert.NoError(t, svc.CheckHealth(t.Context()))
+			assert.Empty(t, store.requests("/"), "an optional bucket was listed for the Service's readiness")
+
+			_, err = b.Read(t.Context(), "blob")
+			require.Error(t, err)
+			assert.False(t, IsNotFound(err))
+			assert.Equal(t, codes.Error, spanNamed(t, rec, "Bucket: Read").Status().Code)
+			assert.Equal(t, []string{"Read=error"}, outcomes(t, rec))
+		})
+	}
+}
+
+// TestConnect_OptionalStillOpens pins the one failure an optional bucket still
+// reports at Connect: a driver that cannot open the bucket at all.
+func TestConnect_OptionalStillOpens(t *testing.T) {
+	svc, _ := servicetest.New(t)
+
+	_, err := Connect(t.Context(), svc, Config{
+		Bucket:   filepath.Join(t.TempDir(), "missing"),
+		Driver:   DriverLocal{},
+		Optional: true,
+	})
+
+	assertServiceUnavailable(t, err, "Failed to open bucket")
+}
+
+// TestConnect_NotOptionalByDefault pins that the zero Config keeps the readiness
+// probe listing the bucket.
+func TestConnect_NotOptionalByDefault(t *testing.T) {
+	store := newFakeS3(t)
+	svc, _ := servicetest.New(t)
+
+	_, err := Connect(t.Context(), svc, Config{Bucket: "my-bucket", Driver: s3Driver(store.URL)})
+	require.NoError(t, err)
+
+	store.status.Store(http.StatusForbidden)
+	assert.Error(t, svc.CheckHealth(t.Context()))
+}
+
+// recordingTransport is an http.RoundTripper that records every request it is
+// handed, as "<method> <path>", and sends it through http.DefaultTransport.
+type recordingTransport struct {
+	mu   sync.Mutex
+	sent []string
+}
+
+// RoundTrip records req, and sends it.
+func (rt *recordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.mu.Lock()
+	rt.sent = append(rt.sent, req.Method+" "+req.URL.Path)
+	rt.mu.Unlock()
+
+	return http.DefaultTransport.RoundTrip(req)
+}
+
+// requests returns the requests recorded so far.
+func (rt *recordingTransport) requests() []string {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+
+	return slices.Clone(rt.sent)
+}
+
+// TestConnect_Transport pins Config.Transport for every cloud driver: every
+// request the store receives — the listing of Connect, Exists, a range read, a
+// listing and, for Google Cloud, the exchange of the key for a token — went
+// through the transport, so that none can reach a destination it refuses.
+func TestConnect_Transport(t *testing.T) {
+	for _, cloud := range cloudCases() {
+		t.Run(cloud.name, func(t *testing.T) {
+			cloud.hostile(t)
+
+			store := cloud.fake(t)
+			store.put("blob", rangeBlob)
+
+			transport := &recordingTransport{}
+			cfg := cloud.config(t, store.URL)
+			cfg.Transport = transport
+
+			b, _ := connectFake(t, cfg)
+
+			_, err := b.Exists(t.Context(), "blob")
+			require.NoError(t, err)
+
+			data, err := b.ReadRange(t.Context(), "blob", 0, 2)
+			require.NoError(t, err)
+			assert.Equal(t, "01", string(data))
+
+			assert.Equal(t, []string{"blob"}, keysOf(collect(t, b, "")))
+
+			var received []string
+			for _, req := range store.requests("/") {
+				received = append(received, req.method+" "+req.path)
+			}
+
+			require.NotEmpty(t, received)
+			assert.ElementsMatch(t, received, transport.requests(), "a request reached the store without going through the transport")
+		})
+	}
+}
+
+// TestConnect_TransportIsIgnoredLocally pins that the local driver, which sends no
+// request, accepts a transport and never uses it.
+func TestConnect_TransportIsIgnoredLocally(t *testing.T) {
+	transport := &recordingTransport{}
+	b, _ := connectLocal(t, Config{Transport: transport})
+
+	require.NoError(t, b.Write(t.Context(), "blob", []byte(rangeBlob), nil))
+
+	data, err := b.ReadRange(t.Context(), "blob", 1, 2)
+	require.NoError(t, err)
+	assert.Equal(t, "12", string(data))
+	assert.Empty(t, transport.requests())
 }

@@ -1,6 +1,7 @@
 package bucket
 
 import (
+	"crypto/md5"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -11,9 +12,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -60,18 +63,18 @@ func encodeKey(t *testing.T, fields map[string]string) string {
 	return string(encoded)
 }
 
-// newFakeGCS starts a Cloud Storage fakeStore serving both the token endpoint a
-// key's token_uri names — at "/token" — and the JSON API listing a bucket. The
-// token it issues for an assertion is "token-for-<email>", the email being the
+// newFakeGCS starts a Cloud Storage fakeStore serving the token endpoint a key's
+// token_uri names — at "/token" — the JSON API listing a bucket, in one page, and
+// asking for an object, and the XML API reading one, whole or by range. The token
+// it issues for an assertion is "token-for-<email>", the email being the
 // assertion's issuer, so that a request's Authorization tells which key it was
 // authorized with.
 func newFakeGCS(t *testing.T) *fakeStore {
 	t.Helper()
 
-	return newFakeStore(t, func(rw http.ResponseWriter, req *http.Request, status int) {
-		rw.Header().Set("Content-Type", "application/json")
-
-		if req.URL.Path == "/token" {
+	return newFakeStore(t, func(store *fakeStore, rw http.ResponseWriter, req *http.Request, status int) {
+		switch {
+		case req.URL.Path == "/token":
 			issuer, err := assertionIssuer(req.FormValue("assertion"))
 			if err != nil {
 				t.Errorf("the token request carries no readable assertion: %v", err)
@@ -79,26 +82,108 @@ func newFakeGCS(t *testing.T) *fakeStore {
 				return
 			}
 
+			rw.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(rw, `{"access_token":"token-for-%s","token_type":"Bearer","expires_in":3600}`, issuer)
-			return
-		}
-
-		// A request for one object is Exists asking for a blob, which the fake
-		// never holds.
-		if strings.Contains(req.URL.Path, "/o/") {
-			rw.WriteHeader(http.StatusNotFound)
-			fmt.Fprint(rw, `{"error":{"code":404,"message":"No such object."}}`)
-			return
-		}
-
-		switch status {
-		case http.StatusOK:
-			fmt.Fprint(rw, `{"kind":"storage#objects"}`)
+		case strings.HasPrefix(req.URL.Path, "/storage/v1/"):
+			listGCS(store, rw, req, status)
 		default:
-			rw.WriteHeader(status)
-			fmt.Fprintf(rw, `{"error":{"code":%d,"message":"%s"}}`, status, http.StatusText(status))
+			// The XML API reads an object at /<bucket>/<key>.
+			_, key, _ := strings.Cut(strings.TrimPrefix(req.URL.Path, "/"), "/")
+			store.read(rw, req, func() {
+				readGCS(store, rw, req, key, status)
+			})
 		}
 	})
+}
+
+// gcsObject is an object as the JSON API lists it.
+type gcsObject struct {
+	Kind    string `json:"kind"`
+	Name    string `json:"name"`
+	Bucket  string `json:"bucket"`
+	Size    string `json:"size"`
+	Updated string `json:"updated"`
+	MD5Hash string `json:"md5Hash"`
+	ETag    string `json:"etag"`
+}
+
+// listGCS answers a JSON API request: a listing, with every object under its
+// prefix, or a request for one object, which is Exists asking for a blob, which
+// the fake never holds.
+func listGCS(store *fakeStore, rw http.ResponseWriter, req *http.Request, status int) {
+	rw.Header().Set("Content-Type", "application/json")
+
+	if strings.Contains(req.URL.Path, "/o/") {
+		rw.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(rw, `{"error":{"code":404,"message":"No such object."}}`)
+		return
+	}
+
+	if status != http.StatusOK {
+		rw.WriteHeader(status)
+		fmt.Fprintf(rw, `{"error":{"code":%d,"message":"%s"}}`, status, http.StatusText(status))
+		return
+	}
+
+	items := []gcsObject{}
+	for _, key := range store.keys(req.URL.Query().Get("prefix")) {
+		content, _ := store.blob(key)
+		sum := md5.Sum([]byte(content))
+
+		items = append(items, gcsObject{
+			Kind:    "storage#object",
+			Name:    key,
+			Bucket:  "my-bucket",
+			Size:    strconv.Itoa(len(content)),
+			Updated: fakeModTime.Format(time.RFC3339),
+			MD5Hash: base64.StdEncoding.EncodeToString(sum[:]),
+			ETag:    gcsETag(content),
+		})
+	}
+
+	body, err := json.Marshal(map[string]any{"kind": "storage#objects", "items": items})
+	if err != nil {
+		rw.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	_, _ = rw.Write(body)
+}
+
+// readGCS answers an XML API read of the object at key, with the range it asks
+// for.
+func readGCS(store *fakeStore, rw http.ResponseWriter, req *http.Request, key string, status int) {
+	if status != http.StatusOK {
+		writeGCSError(rw, status, "AccessDenied", "Access denied.")
+		return
+	}
+
+	content, ok := store.blob(key)
+	if !ok {
+		writeGCSError(rw, http.StatusNotFound, "NoSuchKey", "The specified key does not exist.")
+		return
+	}
+
+	rw.Header().Set("Content-Type", "application/octet-stream")
+	rw.Header().Set("X-Goog-Generation", "1")
+	rw.Header().Set("X-Goog-Metageneration", "1")
+	if !writeRange(rw, req, content) {
+		writeGCSError(rw, http.StatusRequestedRangeNotSatisfiable, "InvalidRange", "The requested range cannot be satisfied.")
+	}
+}
+
+// writeGCSError answers with status and an error of the XML API.
+func writeGCSError(rw http.ResponseWriter, status int, code, message string) {
+	rw.Header().Set("Content-Type", "application/xml")
+	rw.WriteHeader(status)
+	fmt.Fprintf(rw, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>%s</Message></Error>`, code, message)
+}
+
+// gcsETag returns the entity tag Cloud Storage lists an object with, bare: a token
+// derived from its content.
+func gcsETag(content string) string {
+	sum := md5.Sum([]byte(content))
+	return "C" + base64.RawStdEncoding.EncodeToString(sum[:6])
 }
 
 // assertionIssuer returns the issuer of a JWT assertion, read from its claims

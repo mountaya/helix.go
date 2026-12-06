@@ -1,44 +1,143 @@
 package bucket
 
 import (
+	"crypto/md5"
+	"encoding/hex"
 	"fmt"
+	"html"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-// newFakeS3 starts an S3-compatible fakeStore answering the requests Connect,
-// CheckHealth and Exists make: listing the bucket, and asking for a blob, which it
-// never holds.
+// fakeS3PageSize is the most keys one listing of newFakeS3 holds, whatever the
+// request asks for, so that a test of pagination needs only a few blobs.
+const fakeS3PageSize = 2
+
+// newFakeS3 starts an S3-compatible fakeStore, addressed path-style, answering
+// the requests a Bucket makes: listing the bucket, a page of fakeS3PageSize keys
+// at most, asking for a blob (HEAD), and reading one, whole or by range.
 func newFakeS3(t *testing.T) *fakeStore {
 	t.Helper()
 
-	return newFakeStore(t, func(rw http.ResponseWriter, req *http.Request, status int) {
-		// A HEAD is Exists asking for a blob, which the fake never holds.
-		if req.Method == http.MethodHead {
-			rw.WriteHeader(http.StatusNotFound)
-			return
-		}
+	return newFakeStore(t, func(store *fakeStore, rw http.ResponseWriter, req *http.Request, status int) {
+		_, key, _ := strings.Cut(strings.TrimPrefix(req.URL.Path, "/"), "/")
 
-		rw.Header().Set("Content-Type", "application/xml")
+		switch {
+		case key == "":
+			listS3(store, rw, req, status)
+		case req.Method == http.MethodHead:
+			content, ok := store.blob(key)
+			if !ok {
+				rw.WriteHeader(http.StatusNotFound)
+				return
+			}
 
-		switch status {
-		case http.StatusOK:
-			fmt.Fprint(rw, `<?xml version="1.0" encoding="UTF-8"?>`+
-				`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`+
-				`<Name>my-bucket</Name><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated>`+
-				`</ListBucketResult>`)
-		case http.StatusNotFound:
-			rw.WriteHeader(status)
-			fmt.Fprint(rw, `<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>`)
+			rw.Header().Set("Content-Length", strconv.Itoa(len(content)))
+			rw.Header().Set("Last-Modified", fakeModTime.Format(http.TimeFormat))
+			rw.Header().Set("ETag", s3ETag(content))
+			rw.WriteHeader(http.StatusOK)
 		default:
-			rw.WriteHeader(status)
-			fmt.Fprint(rw, `<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`)
+			store.read(rw, req, func() {
+				readS3(store, rw, req, key, status)
+			})
 		}
 	})
+}
+
+// listS3 answers a ListObjectsV2 request with the blobs under its prefix, after
+// its continuation token, the last key of the page before.
+func listS3(store *fakeStore, rw http.ResponseWriter, req *http.Request, status int) {
+	if status != http.StatusOK {
+		writeS3Error(rw, status)
+		return
+	}
+
+	query := req.URL.Query()
+	keys := store.keys(query.Get("prefix"))
+	if token := query.Get("continuation-token"); token != "" {
+		keys = slices.DeleteFunc(keys, func(key string) bool { return key <= token })
+	}
+
+	maxKeys, err := strconv.Atoi(query.Get("max-keys"))
+	if err != nil || maxKeys <= 0 {
+		maxKeys = 1000
+	}
+
+	page := keys[:min(len(keys), maxKeys, fakeS3PageSize)]
+	truncated := len(page) < len(keys)
+
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>`)
+	b.WriteString(`<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>my-bucket</Name>`)
+	fmt.Fprintf(&b, `<KeyCount>%d</KeyCount><MaxKeys>%d</MaxKeys><IsTruncated>%t</IsTruncated>`, len(page), maxKeys, truncated)
+
+	for _, key := range page {
+		content, _ := store.blob(key)
+		fmt.Fprintf(&b, `<Contents><Key>%s</Key><LastModified>%s</LastModified><ETag>%s</ETag><Size>%d</Size><StorageClass>STANDARD</StorageClass></Contents>`,
+			html.EscapeString(key), fakeModTime.Format("2006-01-02T15:04:05.000Z"), html.EscapeString(s3ETag(content)), len(content))
+	}
+
+	if truncated {
+		fmt.Fprintf(&b, `<NextContinuationToken>%s</NextContinuationToken>`, html.EscapeString(page[len(page)-1]))
+	}
+
+	b.WriteString(`</ListBucketResult>`)
+
+	rw.Header().Set("Content-Type", "application/xml")
+	fmt.Fprint(rw, b.String())
+}
+
+// readS3 answers a GetObject request for the blob at key, with the range it asks
+// for.
+func readS3(store *fakeStore, rw http.ResponseWriter, req *http.Request, key string, status int) {
+	if status != http.StatusOK {
+		writeS3Error(rw, status)
+		return
+	}
+
+	content, ok := store.blob(key)
+	if !ok {
+		rw.Header().Set("Content-Type", "application/xml")
+		rw.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(rw, `<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message></Error>`)
+
+		return
+	}
+
+	rw.Header().Set("ETag", s3ETag(content))
+	if !writeRange(rw, req, content) {
+		rw.Header().Set("Content-Type", "application/xml")
+		rw.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		fmt.Fprint(rw, `<Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message></Error>`)
+	}
+}
+
+// writeS3Error answers with the error S3 gives a status: a missing bucket for a
+// 404, and refused credentials for any other.
+func writeS3Error(rw http.ResponseWriter, status int) {
+	rw.Header().Set("Content-Type", "application/xml")
+	rw.WriteHeader(status)
+
+	if status == http.StatusNotFound {
+		fmt.Fprint(rw, `<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>`)
+		return
+	}
+
+	fmt.Fprint(rw, `<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`)
+}
+
+// s3ETag returns the entity tag S3 gives a blob uploaded whole: the hex MD5 of its
+// content, quoted.
+func s3ETag(content string) string {
+	sum := md5.Sum([]byte(content))
+	return `"` + hex.EncodeToString(sum[:]) + `"`
 }
 
 // setHostileS3Env sets every source the AWS SDK's default chain reads

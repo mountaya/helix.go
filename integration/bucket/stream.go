@@ -28,6 +28,9 @@ type reader struct {
 	ctx context.Context
 	op  *integration.Operation
 
+	// redacted is Config.RedactIdentifiers: the error recorded is redacted.
+	redacted bool
+
 	// failed is set once an error has been recorded, so that a reader failing on
 	// every call records one error rather than one per call.
 	failed bool
@@ -70,7 +73,7 @@ func (r *reader) fail(err error) {
 	}
 
 	r.failed = true
-	r.op.RecordError("failed to read blob", err)
+	recordError(r.op, "failed to read blob", err, r.redacted)
 }
 
 // writer is the io.WriteCloser NewWriter returns. It holds the operation open
@@ -82,6 +85,9 @@ type writer struct {
 	// given on reader.
 	ctx context.Context
 	op  *integration.Operation
+
+	// redacted is Config.RedactIdentifiers: the error recorded is redacted.
+	redacted bool
 
 	// failed is set once an error has been recorded, so that a write failing and
 	// the Close that follows it record one error rather than two.
@@ -126,5 +132,5 @@ func (w *writer) fail(err error) {
 	}
 
 	w.failed = true
-	w.op.RecordError("failed to write blob", err)
+	recordError(w.op, "failed to write blob", err, w.redacted)
 }

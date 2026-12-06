@@ -4,7 +4,9 @@ import (
 	"encoding/base64"
 	jsonv1 "encoding/json"
 	"encoding/json/v2"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/mountaya/helix.go/errorstack"
 
@@ -173,6 +175,47 @@ func TestConfig_Sanitize(t *testing.T) {
 				errorstack.Entry{Message: "Must be set", Path: []any{"config", "driver", "region"}},
 				errorstack.Entry{Message: "Must be set", Path: []any{"config", "driver", "access_key_id"}},
 				errorstack.Entry{Message: "Must be set", Path: []any{"config", "driver", "secret_access_key"}},
+			),
+		},
+		{
+			name: "hedging, a cap, a transport, optional and redacted are kept",
+			before: Config{
+				Driver:                  DriverLocal{},
+				Bucket:                  "anything",
+				Transport:               http.DefaultTransport,
+				HedgeAfter:              150 * time.Millisecond,
+				MaxConcurrentRangeReads: 8,
+				Optional:                true,
+				RedactIdentifiers:       true,
+			},
+			after: Config{
+				Driver:                  DriverLocal{},
+				Bucket:                  "anything",
+				Transport:               http.DefaultTransport,
+				HedgeAfter:              150 * time.Millisecond,
+				MaxConcurrentRangeReads: 8,
+				Optional:                true,
+				RedactIdentifiers:       true,
+			},
+			err: nil,
+		},
+		{
+			name: "negative hedge delay and cap return an error each",
+			before: Config{
+				Driver:                  DriverLocal{},
+				Bucket:                  "anything",
+				HedgeAfter:              -time.Millisecond,
+				MaxConcurrentRangeReads: -1,
+			},
+			after: Config{
+				Driver:                  DriverLocal{},
+				Bucket:                  "anything",
+				HedgeAfter:              -time.Millisecond,
+				MaxConcurrentRangeReads: -1,
+			},
+			err: errorstack.NewValidation(
+				errorstack.Entry{Message: "Must not be negative", Path: []any{"config", "hedge_after"}},
+				errorstack.Entry{Message: "Must not be negative", Path: []any{"config", "max_concurrent_range_reads"}},
 			),
 		},
 		{
@@ -348,6 +391,38 @@ func TestConfig_DriverIsNotDecoded(t *testing.T) {
 			cfg = Config{}
 			require.NoError(t, codec.unmarshal([]byte(`{"name":"uploads","bucket":"my-bucket","subfolder":"a/"}`), &cfg))
 			assert.Equal(t, Config{Name: "uploads", Bucket: "my-bucket", Subfolder: "a/"}, cfg)
+		})
+	}
+}
+
+// TestConfig_NewFieldsKeepTheEncoding pins that a Config leaving the fields added
+// with range reads at their zero value encodes exactly as it did before them,
+// with either codec, and that the transport is never encoded.
+func TestConfig_NewFieldsKeepTheEncoding(t *testing.T) {
+	for _, codec := range jsonCodecs {
+		t.Run(codec.name, func(t *testing.T) {
+			encoded, err := codec.marshal(Config{Bucket: "my-bucket", Driver: DriverLocal{}, Transport: http.DefaultTransport})
+			require.NoError(t, err)
+
+			for _, member := range []string{"transport", "hedge_after", "max_concurrent_range_reads", "optional", "redact_identifiers"} {
+				assert.NotContains(t, string(encoded), `"`+member+`"`)
+			}
+
+			encoded, err = codec.marshal(Config{
+				Bucket:                  "my-bucket",
+				Driver:                  DriverLocal{},
+				Transport:               http.DefaultTransport,
+				MaxConcurrentRangeReads: 8,
+				Optional:                true,
+				RedactIdentifiers:       true,
+			})
+			require.NoError(t, err)
+
+			text := string(encoded)
+			assert.Contains(t, text, `"max_concurrent_range_reads":8`)
+			assert.Contains(t, text, `"optional":true`)
+			assert.Contains(t, text, `"redact_identifiers":true`)
+			assert.NotContains(t, text, `"transport"`)
 		})
 	}
 }

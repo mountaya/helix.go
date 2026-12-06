@@ -3,9 +3,11 @@ package bucket
 import (
 	"context"
 	"io"
+	"net/http"
 	"net/url"
 	"reflect"
 	"regexp"
+	"strings"
 
 	"github.com/mountaya/helix.go/errorstack"
 
@@ -40,8 +42,27 @@ type Driver interface {
 	// returned no entry. Next to the bucket, it returns what the connection must
 	// close once the bucket is closed, or nil when there is nothing.
 	//
+	// transport is Config.Transport: when it is not nil, a cloud driver sends every
+	// request through it, and no other. The local driver sends none.
+	//
 	// ctx bounds the opening only: nothing open builds may keep it.
-	open(ctx context.Context, bucket string) (*blob.Bucket, io.Closer, error)
+	open(ctx context.Context, bucket string, transport http.RoundTripper) (*blob.Bucket, io.Closer, error)
+
+	// rangeNotSatisfiable reports whether err is the provider refusing a range
+	// read because the range starts past the blob's last byte: an HTTP 416, which
+	// the Go CDK reports with no code of its own.
+	rangeNotSatisfiable(err error) bool
+
+	// rangeIgnored reports whether r, opened for a range starting at offset, holds
+	// the blob from its first byte instead: the provider, or a proxy in front of
+	// it, answered the range read with the whole blob, and the bytes at the start
+	// of r are not the range's.
+	rangeIgnored(r *blob.Reader, offset int64) bool
+
+	// etag returns the entity tag of a blob the way List found it, quoted as an
+	// HTTP ETag header quotes one, or the empty string when the provider's listing
+	// carries none.
+	etag(obj *blob.ListObject) string
 }
 
 // isNil reports whether d holds no driver: nil itself, or a nil pointer to one,
@@ -123,6 +144,18 @@ func validateEndpoint(endpoint string) []errorstack.Entry {
 		Message: "Must be an http or https URL without credentials, query or fragment",
 		Path:    driverPath("endpoint"),
 	}}
+}
+
+// quoteETag returns etag quoted as an HTTP ETag header quotes it, strong or weak.
+// Cloud Storage and Blob Storage list a blob's entity tag bare, where S3 lists it
+// quoted and every provider sends it quoted in a header: quoting the bare ones is
+// what lets a caller compare a tag List found to one a response carried.
+func quoteETag(etag string) string {
+	if etag == "" || strings.HasPrefix(etag, `"`) || strings.HasPrefix(etag, `W/"`) {
+		return etag
+	}
+
+	return `"` + etag + `"`
 }
 
 // validateServiceDomain returns an entry when endpoint is set and is not the

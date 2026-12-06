@@ -18,6 +18,8 @@ A single client can target one or more interchangeable endpoints:
 - **Health** of every endpoint can be reported through the Service's readiness
   probe, or, for an upstream the Service can run without, on a gauge that never
   gates readiness. Both are opt-in.
+- **Tail latency and load** can be bounded: a slow attempt hedged to the next
+  endpoint, and the requests in flight capped. Both are opt-in.
 - **Safe by default**: a request path cannot leave an endpoint's host, a redirect
   to another host is not followed, and no query string reaches a span or an error.
 
@@ -60,6 +62,13 @@ $ go get github.com/mountaya/helix.go/integration/httpclient
 - `Optional` (`bool`) — The upstream never gates the Service's readiness: the
   health check answers healthy at once, and a background probe reports the
   upstream on the `httpclient.reachable` gauge instead. Default: `false`.
+- `HedgeAfter` (`time.Duration`) — How long an attempt may go without response
+  headers before a duplicate is sent to the next endpoint, for the requests
+  `Failover` lets the client send again. Default: `0`, which never hedges. See
+  [Hedging](#hedging).
+- `MaxConcurrentRequests` (`int`) — The most requests in flight at once, hedges
+  included; a request beyond it waits for a slot within its context. Default: `0`,
+  which caps nothing. See [Capping the requests in flight](#capping-the-requests-in-flight).
 - `TLS` (`integration.ConfigTLS`) — TLS settings for the default transport, for a
   custom certificate authority or a client certificate. Must not be enabled
   together with `Transport`.
@@ -181,6 +190,52 @@ The client never waits on your behalf: failing over is immediate, and the
 `Retry-After` of the response it returns is yours to act on. `Timeout` bounds each
 attempt, so one call can take up to `len(Endpoints) × Timeout`; give the context a
 deadline to bound a whole call, failover included.
+
+### Hedging
+
+A request that is usually quick and occasionally slow can be hedged: when an
+attempt has no response headers after `HedgeAfter`, a duplicate is sent beside it,
+to the next endpoint in the rotation that has not asked to be left alone, or to the
+same endpoint when there is no other.
+
+```go
+api, err := httpclient.Connect(ctx, svc, httpclient.Config{
+  Name:       "upstream",
+  Endpoints:  []string{"https://api-1.tld", "https://api-2.tld"},
+  HedgeAfter: 200 * time.Millisecond,
+})
+```
+
+- **The first to answer wins.** The first attempt to come back with a status
+  below `500` is returned; the other is cancelled, and its body closed. A `5xx` or
+  a transport error does not answer: the other attempt may yet, and once both have
+  failed the request fails over as `Failover` says, to the endpoint after the two
+  it tried.
+- **Only what failing over allows.** A hedge sends a request again while the
+  first endpoint may already be acting on it, so it is sent for exactly the
+  requests `Failover` lets the client send again after an endpoint answered: under
+  the default `FailoverIdempotent`, an idempotent method or a request carrying an
+  idempotency key; under `FailoverUnsent`, none; under `FailoverAlways`, any. Its
+  body must be replayable (`req.GetBody`), as for failover.
+- **One hedge per request at most**, and only when a slot is free under
+  `MaxConcurrentRequests`: a hedge never waits for one.
+- **Health probes are never hedged.**
+
+Set `HedgeAfter` near the latency most requests stay under, so that only the
+slowest few are sent twice: every hedge is one more request to the endpoints.
+
+### Capping the requests in flight
+
+`MaxConcurrentRequests` bounds how many requests the client has in flight at once,
+hedges included. A request beyond the cap waits for a slot for as long as its
+context allows, and fails with the context's error when it ends first.
+
+A request holds its slot from before its first attempt until its response's body
+is closed or read to its end, or until it fails — read the body and close it, as
+you would anyway: a body left open keeps its slot for good, as it keeps the
+connection under it. A response with no body, such as one to a `HEAD`, frees its
+slot as it is returned. Health probes neither wait for a slot nor take one, so
+readiness answers while traffic fills the cap.
 
 ### Redirects
 
@@ -317,6 +372,8 @@ Each request opens two kinds of span:
   it was sent to. A request ending in a `5xx` is recorded as an error.
 - `HTTP Client: <METHOD> / Attempt` (client) — one per attempt, the call that
   actually left the process, and the span the trace context is propagated from.
+  A hedge is an attempt, and so is the attempt it cancels, recorded with the
+  error its cancellation ended it with.
 
 A method outside the HTTP specification is named `_OTHER`.
 
@@ -324,9 +381,13 @@ A method outside the HTTP specification is named `_OTHER`.
 
 On `HTTP Client: <METHOD>`:
 - `httpclient.name`
-- `httpclient.attempts` — how many endpoints were tried
+- `httpclient.attempts` — how many attempts were sent, a hedge included
 - `httpclient.endpoint` — `<scheme>://<host>` of the endpoint the result came from
 - `httpclient.status_code` — the final status, when one was received
+- `httpclient.hedge.sent` — for a client with `HedgeAfter` set, whether a hedge
+  was sent
+- `httpclient.hedge.answered` — when a hedge was sent, whether its response is the
+  one returned
 
 On `HTTP Client: <METHOD> / Attempt`:
 - `httpclient.name`

@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/base64"
 	"io"
+	"net/http"
 	"net/url"
 	"regexp"
 
 	"github.com/mountaya/helix.go/errorstack"
 
+	azblobblob "github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"go.opentelemetry.io/otel/attribute"
 	"gocloud.dev/blob"
@@ -135,9 +138,10 @@ func (d DriverAzure) attributes() []attribute.KeyValue {
 }
 
 // open opens the container through a client built from d alone
-// (newContainerClient). The client holds nothing the connection has to close.
-func (d DriverAzure) open(ctx context.Context, bucket string) (*blob.Bucket, io.Closer, error) {
-	client, err := newContainerClient(d, bucket)
+// (newContainerClient), sending through transport when it is set. The client
+// holds nothing the connection has to close.
+func (d DriverAzure) open(ctx context.Context, bucket string, transport http.RoundTripper) (*blob.Bucket, io.Closer, error) {
+	client, err := newContainerClient(d, bucket, transport)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -150,6 +154,31 @@ func (d DriverAzure) open(ctx context.Context, bucket string) (*blob.Bucket, io.
 	return b, nil, nil
 }
 
+// rangeNotSatisfiable reports whether err is Blob Storage refusing a range that
+// starts past the blob's last byte, which it answers with the error code
+// InvalidRange.
+func (DriverAzure) rangeNotSatisfiable(err error) bool {
+	return bloberror.HasCode(err, bloberror.InvalidRange)
+}
+
+// rangeIgnored reports whether the download behind r answered a range starting
+// past the first byte with no Content-Range: the whole blob, from its first byte.
+func (DriverAzure) rangeIgnored(r *blob.Reader, offset int64) bool {
+	var resp azblobblob.DownloadStreamResponse
+	return offset > 0 && r.As(&resp) && resp.ContentRange == nil
+}
+
+// etag returns the entity tag Blob Storage lists the blob with, which it lists
+// bare.
+func (DriverAzure) etag(obj *blob.ListObject) string {
+	var item container.BlobItem
+	if !obj.As(&item) || item.Properties == nil || item.Properties.ETag == nil {
+		return ""
+	}
+
+	return quoteETag(string(*item.Properties.ETag))
+}
+
 // newContainerClient returns the client of the container named name that d
 // describes, built from d and from nothing else: the shared key of the account,
 // and the container's URL under Endpoint, or under the account's public Blob
@@ -158,7 +187,10 @@ func (d DriverAzure) open(ctx context.Context, bucket string) (*blob.Bucket, io.
 //
 // The container is joined to the service URL as a path segment, so that its name
 // cannot carry a query of its own into the URL.
-func newContainerClient(d DriverAzure, name string) (*container.Client, error) {
+//
+// A transport replaces the one the SDK builds for itself, so that every request
+// its pipeline sends, a retry included, goes through it.
+func newContainerClient(d DriverAzure, name string, transport http.RoundTripper) (*container.Client, error) {
 	cred, err := container.NewSharedKeyCredential(d.AccountName, d.AccountKey)
 	if err != nil {
 		return nil, err
@@ -174,5 +206,11 @@ func newContainerClient(d DriverAzure, name string) (*container.Client, error) {
 		return nil, err
 	}
 
-	return container.NewClientWithSharedKeyCredential(containerURL, cred, nil)
+	var opts *container.ClientOptions
+	if transport != nil {
+		opts = &container.ClientOptions{}
+		opts.Transport = &http.Client{Transport: transport}
+	}
+
+	return container.NewClientWithSharedKeyCredential(containerURL, cred, opts)
 }

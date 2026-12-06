@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mountaya/helix.go/errorstack"
@@ -18,9 +19,11 @@ import (
 
 // Pre-computed attribute keys to avoid allocations on every call.
 var (
-	attrKeyEndpoint = integration.Key(identifier, "endpoint")
-	attrKeyStatus   = integration.Key(identifier, "status_code")
-	attrKeyAttempts = integration.Key(identifier, "attempts")
+	attrKeyEndpoint      = integration.Key(identifier, "endpoint")
+	attrKeyStatus        = integration.Key(identifier, "status_code")
+	attrKeyAttempts      = integration.Key(identifier, "attempts")
+	attrKeyHedgeSent     = integration.Key(identifier, "hedge.sent")
+	attrKeyHedgeAnswered = integration.Key(identifier, "hedge.answered")
 )
 
 // newTunedTransport returns an *http.Transport with connection-pooling defaults
@@ -68,6 +71,90 @@ func setRequestAttributes(op *integration.Operation, e *endpoint, status, attemp
 	}
 
 	op.SetAttributes(attrs...)
+}
+
+// setHedgeAttributes sets what came of hedging a request on its Operation, the
+// way setRequestAttributes sets what came of failing it over: whether a hedge was
+// sent and, when one was, whether its response is the one returned. It is set
+// for a client that hedges (Config.HedgeAfter) alone, so that one that does not
+// emits what it always has.
+func setHedgeAttributes(op *integration.Operation, hedge hedgeOutcome) {
+	if !op.IsRecording() {
+		return
+	}
+
+	if !hedge.sent {
+		op.SetAttributes(attrKeyHedgeSent.Bool(false))
+		return
+	}
+
+	op.SetAttributes(attrKeyHedgeSent.Bool(true), attrKeyHedgeAnswered.Bool(hedge.answered))
+}
+
+// withRelease returns resp, with release run once its body is done with: closed,
+// or read to its end or to an error, whichever comes first.
+//
+// A response with no body to read (bodiless) has release run at once, and so does
+// one that switched protocols: its body is the connection, which net/http hands
+// over to the caller, as an io.ReadWriteCloser left as it is, and which is a
+// request in flight no more.
+//
+// It is how a response keeps what it holds — a slot under
+// Config.MaxConcurrentRequests, the context of a hedged attempt — for exactly as
+// long as the caller reads it.
+func withRelease(resp *http.Response, release func()) *http.Response {
+	if resp.StatusCode == http.StatusSwitchingProtocols || bodiless(resp) {
+		release()
+		return resp
+	}
+
+	resp.Body = &releasingBody{ReadCloser: resp.Body, release: release}
+	return resp
+}
+
+// bodiless reports whether resp has no body to read: one answering a HEAD, one
+// whose status never has a body (204, 304), or one whose length is zero. net/http
+// hands such a body over as http.NoBody, which a client with a Timeout wraps, so
+// that the body itself cannot be compared to it.
+func bodiless(resp *http.Response) bool {
+	switch {
+	case resp.Body == nil || resp.Body == http.NoBody:
+		return true
+	case resp.Request != nil && resp.Request.Method == http.MethodHead:
+		return true
+	case resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified:
+		return true
+	default:
+		return resp.ContentLength == 0
+	}
+}
+
+// releasingBody is a response body that runs release once, as soon as it is
+// closed or read to its end or to an error: nothing more comes of it then.
+type releasingBody struct {
+	io.ReadCloser
+
+	once    sync.Once
+	release func()
+}
+
+// Read reads from the body, and releases what it holds once nothing more can be
+// read.
+func (b *releasingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.once.Do(b.release)
+	}
+
+	return n, err
+}
+
+// Close closes the body, and releases what it holds.
+func (b *releasingBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(b.release)
+
+	return err
 }
 
 // idempotent reports whether req can be sent twice with the effect of once: its

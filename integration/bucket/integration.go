@@ -41,6 +41,14 @@ func (d dependency) Close(ctx context.Context) error {
 
 // CheckHealth reports whether the integration can reach the bucket, by listing
 // it — the same check Connect makes.
+//
+// An optional bucket (Config.Optional) is reported healthy at once, without a
+// listing: what it reaches never gates the Service's readiness, and a listing of
+// a bucket that hangs would hold a readiness probe until its context ends.
 func (d dependency) CheckHealth(ctx context.Context) error {
+	if d.conn.optional {
+		return nil
+	}
+
 	return integration.Unhealthy(accessible(ctx, d.conn.client))
 }

@@ -6,10 +6,10 @@
 
 The bucket integration provides a standardized way to interact with blob storage
 providers through drivers. It is a **dependency** integration: calling
-`bucket.Connect(ctx, svc, cfg)` opens the bucket, checks that it can be listed, and
-registers it with the Service through `service.Attach()`. The Service owns its
-lifecycle from then on; the `bucket.Bucket` you get back can read and write blobs,
-not close the bucket.
+`bucket.Connect(ctx, svc, cfg)` opens the bucket, checks that it can be listed
+(unless it is [optional](#optional-buckets)), and registers it with the Service
+through `service.Attach()`. The Service owns its lifecycle from then on; the
+`bucket.Bucket` you get back can read, write and list blobs, not close the bucket.
 
 Supported drivers:
 - [Amazon S3](https://aws.amazon.com/s3/), and S3-compatible services such as MinIO,
@@ -42,6 +42,22 @@ $ go get github.com/mountaya/helix.go/integration/bucket
   normalized: a leading `/` is dropped and a single trailing `/` is added, so
   `"my/subfolder"`, `"/my/subfolder"` and `"my/subfolder/"` are the same folder.
   Default: `""`, the bucket root (`"/"` is the root too).
+- `Transport` (`http.RoundTripper`) — The transport the S3, Google Cloud and Azure
+  drivers send every request through, retries and Google Cloud's token exchange
+  included. The local driver ignores it. Default: each provider SDK's own. See
+  [Choosing where requests go](#choosing-where-requests-go).
+- `HedgeAfter` (`time.Duration`) — How long a range read may go without completing
+  before a second, identical read is sent beside it. Default: `0`, which never
+  hedges. See [Hedging range reads](#hedging-range-reads).
+- `MaxConcurrentRangeReads` (`int`) — The most range reads in flight at once,
+  hedges included; a read beyond it waits for a slot within its context. Default:
+  `0`, which caps nothing.
+- `Optional` (`bool`) — `Connect` does not list the bucket, and its health never
+  gates the Service's readiness. Default: `false`. See
+  [Optional buckets](#optional-buckets).
+- `RedactIdentifiers` (`bool`) — Keep the bucket's name, the subfolder, the
+  endpoint and every key out of the connection's spans and metrics. Default:
+  `false`. See [Storage you do not own](#storage-you-do-not-own).
 
 A `Config` names one provider and configures it with that provider's fields
 alone: a field of another provider does not compile. A validation error names the
@@ -49,7 +65,7 @@ field — `config.driver.region`, `config.driver.account_key` — never its valu
 
 A `Config` encodes to JSON with its driver's own fields, credentials excluded. A
 `"driver"` cannot be decoded from JSON: the driver is set in code, along with the
-credentials it holds.
+credentials it holds. Nor is a `Transport`.
 
 ### `DriverS3`
 
@@ -115,7 +131,8 @@ exchange must succeed for the emulator to be reached.
 
 The identity needs permission to **list** the bucket (`s3:ListBucket`,
 `storage.objects.list`, or listing blobs on Azure) as well as to read and write
-blobs: `Connect` and the readiness probe both check that the bucket can be listed.
+blobs: `Connect` and the readiness probe both check that the bucket can be listed,
+unless the bucket is optional, and `List` lists it.
 
 ## Usage
 
@@ -221,7 +238,8 @@ b, err := bucket.Connect(ctx, svc, bucket.Config{
 - a `SERVICE_UNAVAILABLE` error — `"Failed to open bucket"` or `"Failed to reach
   bucket"` — when the driver cannot open the bucket or cannot list it within
   `ctx`: a missing bucket or directory, refused credentials, an unreachable
-  endpoint. The driver's message is in the entry's `reason` extension.
+  endpoint. The driver's message is in the entry's `reason` extension. An
+  optional bucket is not listed, so only the first can happen to it.
 
 ### Reading
 
@@ -248,6 +266,59 @@ defer r.Close()
 
 _, err = io.Copy(dst, r)
 ```
+
+### Reading a range
+
+`ReadRange` returns `length` bytes of a blob from `offset` — exactly that many, or
+an error. It is meant for random access into a large blob, a few kilobytes to a few
+megabytes at a time:
+
+```go
+// The 4 KiB at offset 1 MiB.
+data, err := b.ReadRange(ctx, "archive.bin", 1<<20, 4<<10)
+switch {
+case bucket.IsNotFound(err):
+  // There is no blob at "archive.bin".
+case errors.Is(err, bucket.ErrOutOfRange):
+  // The blob ends before offset+length.
+case errors.Is(err, bucket.ErrShortRead):
+  // The blob holds the range, but fewer bytes arrived: the transfer was cut short.
+case err != nil:
+  // ...
+}
+```
+
+`offset` must not be negative and `length` must be positive, or a
+`VALIDATION_FAILED` error is returned and nothing is read. A storage service, or a
+proxy in front of it, that answers a range read with the whole blob is an error
+too, rather than the blob's first bytes returned as the range's.
+
+#### Hedging range reads
+
+A range read that is usually quick and occasionally slow can be hedged: when it has
+not completed after `HedgeAfter`, a second, identical read is sent beside it. The
+first of the two to answer — the range, a missing blob, or a range past the end,
+which the other would only repeat — is returned, and the other is cancelled. A
+failure does not answer: the other read may yet, and when both fail, the first
+read's error is returned. A read sends one hedge at most.
+
+```go
+b, err := bucket.Connect(ctx, svc, bucket.Config{
+  Bucket:                  "my-bucket",
+  Driver:                  driver,
+  HedgeAfter:              150 * time.Millisecond,
+  MaxConcurrentRangeReads: 64,
+})
+```
+
+Set `HedgeAfter` near the latency most range reads stay under, so that only the
+slowest few are read twice: every hedge is one more request to the storage
+service.
+
+`MaxConcurrentRangeReads` caps the range reads in flight, hedges included. A read
+beyond the cap waits for a slot for as long as its context allows, and fails with
+the context's error when it ends first; a hedge beyond it is not sent. A cap of
+`1` therefore never hedges. No other method is capped.
 
 ### Writing
 
@@ -303,19 +374,105 @@ if bucket.IsNotFound(err) {
 }
 ```
 
+### Listing
+
+`List` returns the blobs whose key starts with a prefix — every one under it, not
+one level of a hierarchy — as an iterator. It fetches them a page at a time, as
+you range over it; a range that stops early asks for no further page:
+
+```go
+for blob, err := range b.List(ctx, "logs/2025/") {
+  if err != nil {
+    // The listing failed. It ends here.
+    return err
+  }
+
+  fmt.Println(blob.Key, blob.Size, blob.ModTime, blob.ETag)
+}
+```
+
+Each `bucket.BlobInfo` carries the blob's `Key` (below `Subfolder`, like every key
+a `Bucket` takes), `Size`, `ModTime`, and, where the provider lists them, its
+`MD5` and its `ETag`, quoted as an HTTP `ETag` header quotes it:
+
+| Driver | `MD5` | `ETag` |
+|---|---|---|
+| S3 | read from the `ETag`, so none for a blob uploaded in parts | yes |
+| Google Cloud | none for a composite object | yes |
+| Azure | when the blob was stored with one | yes |
+| Local | for a file the driver wrote | no |
+
 ### Missing blobs
 
-`Read`, `NewReader` and `Delete` report a missing blob as an error wrapping
-`bucket.ErrNotFound`: test for it with `bucket.IsNotFound(err)` or
+`Read`, `NewReader`, `ReadRange` and `Delete` report a missing blob as an error
+wrapping `bucket.ErrNotFound`: test for it with `bucket.IsNotFound(err)` or
 `errors.Is(err, bucket.ErrNotFound)`. `Exists` reports it as `false` with a `nil`
 error. A missing blob is an answer rather than a failure, so it is not recorded as
-an error on the span and is measured with the outcome `ok`.
+an error on the span and is measured with the outcome `ok`. A range past the end of
+a blob is a failure, recorded as one.
+
+### Choosing where requests go
+
+`Transport` is the `http.RoundTripper` the S3, Google Cloud and Azure drivers send
+every request through: each request to the storage service, each retry of one, and
+Google Cloud's exchange of the service account key for an access token. Supply one
+to decide where those requests may go — one whose dialer refuses some
+destinations keeps every request of the connection away from them:
+
+```go
+b, err := bucket.Connect(ctx, svc, bucket.Config{
+  Bucket: "my-bucket",
+  Driver: driver,
+  Transport: &http.Transport{
+    DialContext: guardedDialer.DialContext, // Refuses the destinations you rule out.
+  },
+})
+```
+
+It replaces each SDK's own transport, timeouts and proxy settings included: set on
+it whatever of those you need. The local driver sends no request, and ignores it.
+
+### Optional buckets
+
+A bucket that serves part of the Service's work, and that the Service can keep
+running without, should not stop the Service from starting, nor gate its
+readiness. Mark it `Optional`:
+
+- `Connect` opens the driver's client and attaches it without a request: it does
+  not list the bucket. A driver that cannot open the bucket at all — the local
+  driver without its directory — still fails `Connect`.
+- `CheckHealth` answers healthy at once, without listing the bucket, so a bucket
+  that is down or hangs leaves every replica ready.
+
+A bucket that is missing, refuses the credentials or cannot be reached is then
+found out on use: every operation fails as the driver fails it, with the driver's
+error returned to you, recorded on the operation's span, and measured under
+`bucket.operation.duration` with the outcome `error`. That metric's error rate,
+by `bucket.name`, is how to watch an optional bucket: unlike the HTTP client and
+ClickHouse, the bucket has no background probe and no reachability gauge.
+
+### Storage you do not own
+
+`RedactIdentifiers` keeps the names of what the connection reaches out of its
+telemetry, for storage whose names are not yours to export. No span carries the
+bucket's name (`bucket.bucket`), the subfolder (`bucket.subfolder`), the endpoint
+(`bucket.endpoint`), a key (`bucket.key`) or a listing's prefix (`bucket.prefix`),
+and an error is recorded as the kind of failure alone — `blob operation failed
+(code=PermissionDenied)` — since the driver's text quotes the key, and, for a Blob
+Storage error or a transport error, the URL of the request. Measurements never
+carry any of them.
+
+What stays is what names the connection rather than the storage: the operations'
+names, `bucket.name`, `bucket.driver` and, for S3, `bucket.region`. Choose a
+`Name` that does not name the bucket. The errors returned to you are left as the
+driver wrote them, and can name all of the above: record them with the same care.
 
 ## Health
 
 `CheckHealth` lists the bucket, the same check `Connect` makes. When it fails, the
 Service's readiness probe answers a generic `503` with no detail; the failure, with
-the driver's message in its `reason`, goes to the log and the span.
+the driver's message in its `reason`, goes to the log and the span. An optional
+bucket is reported healthy without a listing.
 
 ## Telemetry
 
@@ -326,6 +483,8 @@ Every operation is a `client` span named after the method:
 - `Bucket: Exists`
 - `Bucket: Read`
 - `Bucket: NewReader` — ends when the reader is closed
+- `Bucket: ReadRange` — covers the wait for a slot, and a hedge
+- `Bucket: List` — ends when the range over it ends
 - `Bucket: Write`
 - `Bucket: NewWriter` — ends when the writer is closed
 - `Bucket: Delete`
@@ -334,14 +493,20 @@ Every span carries:
 - `bucket.name`
 - `bucket.driver` — `"s3"`, `"azure"`, `"google"` or `"local"`
 - `bucket.bucket`
-- `bucket.key`
+- `bucket.key` — on every span but `List`'s, which carries `bucket.prefix`
 
 When set, these are carried as well:
 - `bucket.subfolder`
 - `bucket.region` (S3)
 - `bucket.endpoint`
 
-A credential is never carried.
+With `HedgeAfter` set, a `ReadRange` span also carries:
+- `bucket.hedge.sent` — whether a hedge was sent
+- `bucket.hedge.answered` — when one was, whether its answer is the one returned
+
+A credential is never carried. With `RedactIdentifiers` set, neither are
+`bucket.bucket`, `bucket.key`, `bucket.prefix`, `bucket.subfolder` nor
+`bucket.endpoint`: see [Storage you do not own](#storage-you-do-not-own).
 
 Example:
 ```
@@ -361,8 +526,9 @@ instrumentation scope, so one operation is one span.
 
 - `bucket.operation.duration` (histogram, seconds) — duration of every operation,
   with the attributes `bucket.name`, `bucket.operation` (`Exists`, `Read`,
-  `NewReader`, `Write`, `NewWriter`, `Delete`) and `bucket.outcome` (`ok` or
-  `error`). A streamed operation is measured until its reader or writer is closed.
+  `NewReader`, `ReadRange`, `List`, `Write`, `NewWriter`, `Delete`) and
+  `bucket.outcome` (`ok` or `error`). A streamed operation is measured until its
+  reader or writer is closed, and a listing until the range over it ends.
 
 The Go CDK also records `gocloud.dev/blob/latency`, `gocloud.dev/blob/bytes_read`
 and `gocloud.dev/blob/bytes_written` through the global meter provider.
@@ -376,7 +542,10 @@ and `gocloud.dev/blob/bytes_written` through the global meter provider.
 - Credentials are never encoded to JSON, stamped on a span or quoted in a
   validation error, and nothing in the environment can stand in for them or
   redirect requests. The standard HTTP proxy variables (`HTTPS_PROXY`,
-  `NO_PROXY`) still apply, as for any Go HTTP client.
+  `NO_PROXY`) still apply, as for any Go HTTP client, unless a `Transport` is set:
+  then they apply only if it reads them.
+- With a `Transport` set, no cloud driver sends a request any other way, the
+  token exchange of Google Cloud included.
 - An `Endpoint` with credentials, a query or a fragment is refused. An `http://`
   endpoint is plaintext: keep it to a local emulator.
 - A relative directory for the local driver is resolved against the working

@@ -2,7 +2,9 @@ package bucket
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net/http"
 	"regexp"
 
 	"github.com/mountaya/helix.go/errorstack"
@@ -13,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"go.opentelemetry.io/otel/attribute"
 	"gocloud.dev/blob"
 	"gocloud.dev/blob/s3blob"
@@ -107,15 +110,47 @@ func (d DriverS3) attributes() []attribute.KeyValue {
 	}, endpointAttributes(d.Endpoint)...)
 }
 
-// open opens the bucket through an S3 client built from d alone (newS3Client).
-// The client holds nothing the connection has to close.
-func (d DriverS3) open(ctx context.Context, bucket string) (*blob.Bucket, io.Closer, error) {
-	b, err := s3blob.OpenBucket(ctx, newS3Client(d), bucket, nil)
+// open opens the bucket through an S3 client built from d alone (newS3Client),
+// sending through transport when it is set. The client holds nothing the
+// connection has to close.
+func (d DriverS3) open(ctx context.Context, bucket string, transport http.RoundTripper) (*blob.Bucket, io.Closer, error) {
+	b, err := s3blob.OpenBucket(ctx, newS3Client(d, transport), bucket, nil)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	return b, nil, nil
+}
+
+// rangeNotSatisfiable reports whether err is S3 answering 416 Range Not
+// Satisfiable, which it does for a range starting past the object's last byte.
+// The status is read rather than the error code, InvalidRange, so that an
+// S3-compatible service naming it otherwise is recognised as well.
+func (DriverS3) rangeNotSatisfiable(err error) bool {
+	status, ok := errors.AsType[interface {
+		error
+		HTTPStatusCode() int
+	}](err)
+
+	return ok && status.HTTPStatusCode() == http.StatusRequestedRangeNotSatisfiable
+}
+
+// rangeIgnored reports whether the GetObject behind r answered a range starting
+// past the first byte with no Content-Range: the whole object, from its first
+// byte.
+func (DriverS3) rangeIgnored(r *blob.Reader, offset int64) bool {
+	var out s3.GetObjectOutput
+	return offset > 0 && r.As(&out) && out.ContentRange == nil
+}
+
+// etag returns the entity tag S3 lists the object with, which it quotes.
+func (DriverS3) etag(obj *blob.ListObject) string {
+	var object s3types.Object
+	if !obj.As(&object) {
+		return ""
+	}
+
+	return quoteETag(aws.ToString(object.ETag))
 }
 
 // newS3Client returns the S3 client d describes, built from d and from nothing
@@ -132,7 +167,10 @@ func (d DriverS3) open(ctx context.Context, bucket string) (*blob.Bucket, io.Clo
 // Go Cloud configures the clients it loads itself: a burst of failed requests
 // would otherwise exhaust the quota and fail every request after it without
 // retrying, long after the service has recovered.
-func newS3Client(d DriverS3) *s3.Client {
+//
+// A transport replaces the one the SDK builds for itself, so that every request
+// it sends, a retry included, goes through it.
+func newS3Client(d DriverS3, transport http.RoundTripper) *s3.Client {
 	awsCfg := aws.Config{
 		Region:      d.Region,
 		Credentials: credentials.NewStaticCredentialsProvider(d.AccessKeyID, d.SecretAccessKey, ""),
@@ -145,6 +183,10 @@ func newS3Client(d DriverS3) *s3.Client {
 
 	if d.Endpoint != "" {
 		awsCfg.BaseEndpoint = aws.String(d.Endpoint)
+	}
+
+	if transport != nil {
+		awsCfg.HTTPClient = &http.Client{Transport: transport}
 	}
 
 	return s3.NewFromConfig(awsCfg, func(o *s3.Options) {

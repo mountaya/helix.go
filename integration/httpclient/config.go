@@ -183,6 +183,42 @@ type Config struct {
 	//   false
 	Optional bool `json:"optional"`
 
+	// HedgeAfter is how long an attempt may go without response headers before a
+	// duplicate of it is sent beside it: to the next endpoint, or to the same one
+	// when there is only one. The first of the two to answer with a status below
+	// 500 is returned; the other is cancelled, and its body closed. A 5xx or a
+	// transport error does not answer: the other attempt may yet, and once both
+	// have failed the request fails over as Failover says.
+	//
+	// A hedge sends a request again while the endpoint may already be acting on
+	// it, so only a request Failover lets the client send again after an endpoint
+	// answered is hedged — under the default, an idempotent method or a request
+	// carrying an idempotency key — and only when its body can be produced again
+	// (req.GetBody). One request sends one hedge at most, and only when
+	// MaxConcurrentRequests leaves a slot free: a hedge never waits for one.
+	// Health probes are never hedged.
+	//
+	// It trades a little more load on the endpoints for a shorter tail of slow
+	// requests. Set it near the latency most requests stay under, so that only
+	// the slowest few are sent twice. Zero, the default, never hedges.
+	//
+	// Example:
+	//
+	//   200 * time.Millisecond
+	HedgeAfter time.Duration `json:"hedge_after,omitzero"`
+
+	// MaxConcurrentRequests caps how many requests this client has in flight at
+	// once, hedges included. A request holds its slot from before its first
+	// attempt until its response's body is closed or read to its end, or until it
+	// fails: a caller that does neither keeps the slot for good, as it keeps the
+	// connection under it. A request beyond the cap waits for a slot for as long
+	// as its context allows; a hedge beyond it is not sent. Health probes neither
+	// wait for a slot nor take one. Zero, the default, caps nothing.
+	//
+	// A cap of 1 leaves a hedge no slot ever: the request it would duplicate holds
+	// the only one.
+	MaxConcurrentRequests int `json:"max_concurrent_requests,omitzero"`
+
 	// urls are the Endpoints, parsed once by sanitize.
 	urls []*url.URL
 
@@ -275,6 +311,20 @@ func (cfg *Config) sanitize() error {
 		entries = append(entries, errorstack.Entry{
 			Message: "Must not be enabled with a custom transport; configure TLS on the transport instead",
 			Path:    []any{"config", "tls"},
+		})
+	}
+
+	if cfg.HedgeAfter < 0 {
+		entries = append(entries, errorstack.Entry{
+			Message: "Must not be negative",
+			Path:    []any{"config", "hedge_after"},
+		})
+	}
+
+	if cfg.MaxConcurrentRequests < 0 {
+		entries = append(entries, errorstack.Entry{
+			Message: "Must not be negative",
+			Path:    []any{"config", "max_concurrent_requests"},
 		})
 	}
 

@@ -214,7 +214,7 @@ func TestNewS3Client(t *testing.T) {
 
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
-			options := newS3Client(tc.driver).Options()
+			options := newS3Client(tc.driver, nil).Options()
 
 			assert.Equal(t, tc.driver.Region, options.Region)
 			assert.Equal(t, tc.usePathStyle, options.UsePathStyle)
@@ -423,7 +423,7 @@ func TestNewContainerClient(t *testing.T) {
 
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
-			client, err := newContainerClient(azureDriver(tc.endpoint), tc.container)
+			client, err := newContainerClient(azureDriver(tc.endpoint), tc.container, nil)
 			require.NoError(t, err)
 
 			assert.Equal(t, tc.url, client.URL())

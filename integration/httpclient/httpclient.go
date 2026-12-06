@@ -37,6 +37,11 @@ import (
 // rotation for that long, as long as another endpoint is left in it. The client
 // never waits on the caller's behalf: failing over is immediate, and a call is
 // bounded by Config.Timeout per attempt and by the context as a whole.
+//
+// With Config.HedgeAfter set, an attempt without response headers in time is
+// duplicated to the next endpoint, and the first to answer is returned. With
+// Config.MaxConcurrentRequests set, a call waits for a slot, within its context,
+// and its response holds the slot until its body is closed or read to its end.
 type HTTPClient interface {
 
 	// Do sends an HTTP request with the given method, path and body, and returns
@@ -104,6 +109,15 @@ type connection struct {
 	// every replica, and a span and a measurement per poll would bury the traffic
 	// they exist to describe. The probe's own probe is nil.
 	probe *connection
+
+	// hedgeAfter is Config.HedgeAfter, and zero for the probe: a health check is
+	// never hedged.
+	hedgeAfter time.Duration
+
+	// slots caps the requests in flight (Config.MaxConcurrentRequests). It is nil
+	// when nothing is capped, and for the probe: a health check neither waits for
+	// a slot nor takes one.
+	slots slots
 }
 
 // Connect creates an HTTP client given the Config and attaches it to the Service as
@@ -196,6 +210,8 @@ func newConnection(cfg *Config, instCfg integration.InstrumentConfig) (*connecti
 			client:    cfg.newClient(silent, base),
 			endpoints: endpoints,
 		},
+		hedgeAfter: cfg.HedgeAfter,
+		slots:      newSlots(cfg.MaxConcurrentRequests),
 	}
 	conn.prober = newProber(conn)
 
@@ -243,7 +259,8 @@ func (conn *connection) Get(ctx context.Context, path string, opts ...RequestOpt
 	return conn.Do(ctx, http.MethodGet, path, nil, opts...)
 }
 
-// DoRequest automatically handles round-robin, failover, and tracing.
+// DoRequest automatically handles round-robin, failover, hedging, the cap on
+// requests in flight, and tracing.
 //
 // A request refused before anything is sent opens no span: it never happened,
 // and the error returned says why.
@@ -262,6 +279,43 @@ func (conn *connection) DoRequest(req *http.Request) (*http.Response, error) {
 	ctx, op := conn.inst.StartOperation(req.Context(), trace.SpanKindInternal, integration.NormalizeMethod(req.Method))
 	defer op.End(ctx)
 
+	// A request past the cap waits for a slot, within the operation, since the
+	// caller waits as well.
+	if err := conn.slots.acquire(ctx); err != nil {
+		op.RecordError("failed to execute request", err)
+		setRequestAttributes(op, nil, 0, 0)
+		conn.setHedgeAttributes(op, hedgeOutcome{})
+
+		return nil, err
+	}
+
+	resp, err := conn.send(ctx, op, req)
+	if err != nil {
+		conn.slots.release()
+		return nil, err
+	}
+
+	// The slot is the response's from here, until its body is done with.
+	if conn.slots != nil {
+		resp = withRelease(resp, conn.slots.release)
+	}
+
+	return resp, nil
+}
+
+// setHedgeAttributes sets what came of hedging a request on op, for a connection
+// that hedges alone.
+func (conn *connection) setHedgeAttributes(op *integration.Operation, hedge hedgeOutcome) {
+	if conn.hedgeAfter > 0 {
+		setHedgeAttributes(op, hedge)
+	}
+}
+
+// send sends req to the endpoints, round-robin and failing over as
+// Config.Failover allows, and hedges an attempt as Config.HedgeAfter says. It
+// records the outcome on op, and returns either the response or the error the
+// caller gets.
+func (conn *connection) send(ctx context.Context, op *integration.Operation, req *http.Request) (*http.Response, error) {
 	count := len(conn.endpoints)
 
 	// Fast path: a single endpoint has nothing to round-robin or skip.
@@ -279,21 +333,30 @@ func (conn *connection) DoRequest(req *http.Request) (*http.Response, error) {
 		})
 	}
 
+	// A hedge sends the request again while the endpoint may already be acting on
+	// it, as failing over after a 5xx does: it is sent for exactly the requests
+	// mayFailover lets go again once an endpoint answered, which is what a nil
+	// error asks of it, and which also requires a body that can be produced again.
+	hedgeable := conn.hedgeAfter > 0 && conn.mayFailover(req, nil)
+
 	var (
 		retained         *http.Response // most recent 5xx response, kept for the caller
 		retainedEndpoint *endpoint      // endpoint retained came from
 		lastErr          error          // most recent transport error
 		last             *endpoint      // most recently attempted endpoint
 		attempts         int
+		hedge            hedgeOutcome
 	)
 
 	for i := range count {
-		e := conn.endpoints[(start+i)%count]
+		at := (start + i) % count
+		e := conn.endpoints[at]
 
 		// An endpoint that asked to be left alone is skipped, as long as there is
 		// another to send to: when every one of them did, the request goes out
-		// anyway, since the client has no answer of its own to give.
-		if skipPaused && e.paused(now) {
+		// anyway, since the client has no answer of its own to give. The endpoint
+		// a hedge went to has been tried already.
+		if (skipPaused && e.paused(now)) || e == hedge.to {
 			continue
 		}
 
@@ -302,34 +365,55 @@ func (conn *connection) DoRequest(req *http.Request) (*http.Response, error) {
 			drainClose(retained)
 			op.RecordError("failed to execute request", err)
 			setRequestAttributes(op, last, 0, attempts)
+			conn.setHedgeAttributes(op, hedge)
+
 			return nil, err
 		}
 
-		resp, err := conn.attempt(ctx, e, req, attempts == 0)
-		attempts++
-		last = e
+		// One request sends one hedge at most: once one went out, every attempt
+		// after it goes alone.
+		var results []attemptResult
+		if hedgeable && !hedge.sent {
+			results, hedge = conn.hedgedAttempt(ctx, e, conn.hedgeTarget(at, now), req, attempts == 0)
+			if hedge.sent {
+				attempts++
+			}
+		} else {
+			resp, err := conn.attempt(ctx, e, req, attempts == 0)
+			results = []attemptResult{{endpoint: e, resp: resp, err: err}}
+		}
 
-		if err == nil {
-			e.honourRetryAfter(resp)
+		attempts++
+
+		var err error
+		for _, result := range results {
+			last, err = result.endpoint, result.err
+
+			if err != nil {
+
+				// A transport error keeps the last error but must not discard a 5xx
+				// response already retained from an earlier endpoint: the contract
+				// surfaces the last 5xx response when there is one, otherwise the
+				// last transport error.
+				lastErr = err
+				continue
+			}
+
+			result.endpoint.honourRetryAfter(result.resp)
 
 			// Success: drain any 5xx response retained from an earlier endpoint so
 			// its connection returns to the pool instead of leaking.
-			if resp.StatusCode < http.StatusInternalServerError {
+			if result.resp.StatusCode < http.StatusInternalServerError {
 				drainClose(retained)
-				setRequestAttributes(op, e, resp.StatusCode, attempts)
-				return resp, nil
+				setRequestAttributes(op, result.endpoint, result.resp.StatusCode, attempts)
+				conn.setHedgeAttributes(op, hedge)
+
+				return result.resp, nil
 			}
 
 			// A 5xx supersedes the previously retained one.
 			drainClose(retained)
-			retained, retainedEndpoint = resp, e
-		} else {
-
-			// A transport error keeps the last error but must not discard a 5xx
-			// response already retained from an earlier endpoint: the contract
-			// surfaces the last 5xx response when there is one, otherwise the last
-			// transport error.
-			lastErr = err
+			retained, retainedEndpoint = result.resp, result.endpoint
 		}
 
 		if !conn.mayFailover(req, err) {
@@ -345,11 +429,15 @@ func (conn *connection) DoRequest(req *http.Request) (*http.Response, error) {
 	if retained != nil {
 		op.RecordError("failed to execute request", statusError(retained.StatusCode))
 		setRequestAttributes(op, retainedEndpoint, retained.StatusCode, attempts)
+		conn.setHedgeAttributes(op, hedge)
+
 		return retained, nil
 	}
 
 	op.RecordError("failed to execute request", lastErr)
 	setRequestAttributes(op, last, 0, attempts)
+	conn.setHedgeAttributes(op, hedge)
+
 	return nil, lastErr
 }
 

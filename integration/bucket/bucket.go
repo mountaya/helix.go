@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"io"
+	"iter"
 	"sync"
+	"time"
 
 	"github.com/mountaya/helix.go/errorstack"
 	"github.com/mountaya/helix.go/integration"
 	"github.com/mountaya/helix.go/service"
 	"github.com/mountaya/helix.go/telemetry/trace"
 
+	"go.opentelemetry.io/otel/attribute"
 	"gocloud.dev/blob"
 )
 
@@ -22,6 +25,10 @@ import (
 // an error on the operation: see IsNotFound.
 //
 // A Bucket is safe for concurrent use. The readers and writers it opens are not.
+//
+// Its methods grow with the package: implement it outside the package, as a test
+// double does, by embedding a Bucket, so that a method added later does not break
+// the build.
 type Bucket interface {
 
 	// Exists reports whether a blob exists at key. A missing blob is false with a
@@ -44,6 +51,44 @@ type Bucket interface {
 	//
 	// Returns an error wrapping ErrNotFound when there is no blob at key.
 	NewReader(ctx context.Context, key string) (io.ReadCloser, error)
+
+	// ReadRange returns length bytes of the blob at key, starting at offset:
+	// exactly length bytes, or an error. It is meant for random access into a
+	// large blob, a few kilobytes to a few megabytes at a time; use NewReader to
+	// stream more.
+	//
+	// offset must not be negative and length must be positive, or a validation
+	// error is returned without anything being read.
+	//
+	// Returns an error wrapping ErrNotFound when there is no blob at key,
+	// ErrOutOfRange when the range starts at or ends past the blob's last byte,
+	// and ErrShortRead when the blob holds the range but fewer bytes arrived.
+	//
+	// With Config.HedgeAfter set, a read that has not completed in time is sent a
+	// second time, and the first to answer is returned. With
+	// Config.MaxConcurrentRangeReads set, a read waits for a slot, for as long as
+	// ctx allows.
+	ReadRange(ctx context.Context, key string, offset, length int64) ([]byte, error)
+
+	// List returns the blobs whose key starts with prefix, every one under it
+	// rather than one level of a hierarchy, in the order the provider lists them.
+	// An empty prefix lists the whole bucket, or the whole Subfolder.
+	//
+	// The blobs are fetched a page at a time, as the sequence is ranged over: a
+	// range that stops early asks for no further page. A listing that fails
+	// yields its error, with a zero BlobInfo, and ends:
+	//
+	//	for blob, err := range b.List(ctx, "logs/") {
+	//	  if err != nil {
+	//	    return err
+	//	  }
+	//
+	//	  // Use blob.Key, blob.Size, ...
+	//	}
+	//
+	// Each range over the sequence lists the bucket anew, as one operation that
+	// lasts until the range ends. ctx applies to every page.
+	List(ctx context.Context, prefix string) iter.Seq2[BlobInfo, error]
 
 	// Write writes value as the blob at key, with the optional opts, replacing any
 	// blob already there.
@@ -70,7 +115,7 @@ type Bucket interface {
 // what the connection must close after it. It is a variable so that a test can
 // observe the bucket a failed Connect opened, which nothing else hands back.
 var openBucket = func(ctx context.Context, cfg *Config) (*blob.Bucket, io.Closer, error) {
-	return cfg.Driver.open(ctx, cfg.Bucket)
+	return cfg.Driver.open(ctx, cfg.Bucket, cfg.Transport)
 }
 
 // connection is the Bucket handed to the caller. Its lifecycle is reachable only
@@ -85,9 +130,28 @@ type connection struct {
 	// client is the connection made with the Bucket client.
 	client *blob.Bucket
 
+	// driver is Config.Driver, which knows how its provider refuses a range and
+	// lists an entity tag.
+	driver Driver
+
 	// owned is what the driver opened beside the bucket and the connection closes
 	// after it — the Cloud Storage client — or nil when there is nothing.
 	owned io.Closer
+
+	// optional is Config.Optional: Connect did not list the bucket, and the
+	// connection is reported healthy without listing it.
+	optional bool
+
+	// redacted is Config.RedactIdentifiers: no key, prefix or driver error text
+	// reaches a span.
+	redacted bool
+
+	// hedgeAfter is Config.HedgeAfter: zero hedges nothing.
+	hedgeAfter time.Duration
+
+	// slots caps the range reads in flight (Config.MaxConcurrentRangeReads), and is
+	// nil when nothing is capped.
+	slots slots
 
 	// closeOnce makes close idempotent. The driver reports a second Close as an
 	// error, and a bucket closed by a failed Connect must not then fail the
@@ -103,6 +167,9 @@ type connection struct {
 // credentials that are refused, an endpoint that does not answer — is an error
 // coded SERVICE_UNAVAILABLE, whose "reason" extension carries the driver's
 // message: the service fails at start-up rather than at its first request.
+//
+// An optional bucket (Config.Optional) is not listed: Connect sends no request,
+// and fails only when the driver cannot open the bucket at all.
 func Connect(ctx context.Context, svc *service.Service, cfg Config) (Bucket, error) {
 
 	// No need to continue if Config is not valid.
@@ -131,17 +198,29 @@ func Connect(ctx context.Context, svc *service.Service, cfg Config) (Bucket, err
 		)
 	}
 
-	conn := &connection{inst: inst, client: client, owned: owned}
+	conn := &connection{
+		inst:       inst,
+		client:     client,
+		driver:     cfg.Driver,
+		owned:      owned,
+		optional:   cfg.Optional,
+		redacted:   cfg.RedactIdentifiers,
+		hedgeAfter: cfg.HedgeAfter,
+		slots:      newSlots(cfg.MaxConcurrentRangeReads),
+	}
 
 	// Opening a bucket makes no request for most drivers, so this is the first
-	// moment a wrong name or a refused credential can show.
-	if err := accessible(ctx, client); err != nil {
-		_ = conn.close()
+	// moment a wrong name or a refused credential can show. An optional bucket is
+	// left to show it on use.
+	if !cfg.Optional {
+		if err := accessible(ctx, client); err != nil {
+			_ = conn.close()
 
-		return nil, errorstack.Wrap(err, "Failed to reach bucket",
-			errorstack.WithCode(errorstack.CodeServiceUnavailable),
-			errorstack.WithExtension("reason", integration.NormalizeErrorMessage(err)),
-		)
+			return nil, errorstack.Wrap(err, "Failed to reach bucket",
+				errorstack.WithCode(errorstack.CodeServiceUnavailable),
+				errorstack.WithExtension("reason", integration.NormalizeErrorMessage(err)),
+			)
+		}
 	}
 
 	// Hand the connection to the Service, which owns its lifecycle from here. A
@@ -196,6 +275,23 @@ func (conn *connection) close() error {
 	return err
 }
 
+// keyAttrs returns the attributes recording key on an operation's span, and none
+// when the connection redacts its identifiers. They are handed to
+// StartOperation, so that a sampler deciding on attributes sees them.
+func (conn *connection) keyAttrs(key string) []attribute.KeyValue {
+	if conn.redacted {
+		return nil
+	}
+
+	return []attribute.KeyValue{attrKeyKey.String(key)}
+}
+
+// recordError records err on op under msg, redacted when the connection redacts
+// its identifiers. See recordError.
+func (conn *connection) recordError(op *integration.Operation, msg string, err error) {
+	recordError(op, msg, err, conn.redacted)
+}
+
 // Exists reports whether a blob exists at key.
 //
 // The error is returned rather than discarded: an unreachable bucket and an
@@ -204,15 +300,11 @@ func (conn *connection) close() error {
 //
 // It automatically handles tracing and error recording.
 func (conn *connection) Exists(ctx context.Context, key string) (bool, error) {
-	ctx, op := conn.inst.StartOperation(ctx, trace.SpanKindClient, "Exists")
+	ctx, op := conn.inst.StartOperation(ctx, trace.SpanKindClient, "Exists", conn.keyAttrs(key)...)
 	defer op.End(ctx)
 
-	op.SetAttributes(attrKeyKey.String(key))
-
 	exists, err := conn.client.Exists(ctx, key)
-	if err != nil {
-		op.RecordError("failed to check blob existence", err)
-	}
+	conn.recordError(op, "failed to check blob existence", err)
 
 	return exists, err
 }
@@ -221,19 +313,15 @@ func (conn *connection) Exists(ctx context.Context, key string) (bool, error) {
 //
 // It automatically handles tracing and error recording.
 func (conn *connection) Read(ctx context.Context, key string) ([]byte, error) {
-	ctx, op := conn.inst.StartOperation(ctx, trace.SpanKindClient, "Read")
+	ctx, op := conn.inst.StartOperation(ctx, trace.SpanKindClient, "Read", conn.keyAttrs(key)...)
 	defer op.End(ctx)
-
-	op.SetAttributes(attrKeyKey.String(key))
 
 	value, err := conn.client.ReadAll(ctx, key)
 	if missing := asNotFound(err); missing != nil {
 		return nil, missing
 	}
 
-	if err != nil {
-		op.RecordError("failed to read blob", err)
-	}
+	conn.recordError(op, "failed to read blob", err)
 
 	return value, err
 }
@@ -243,8 +331,7 @@ func (conn *connection) Read(ctx context.Context, key string) ([]byte, error) {
 // It automatically handles tracing and error recording, until the reader is
 // closed.
 func (conn *connection) NewReader(ctx context.Context, key string) (io.ReadCloser, error) {
-	ctx, op := conn.inst.StartOperation(ctx, trace.SpanKindClient, "NewReader")
-	op.SetAttributes(attrKeyKey.String(key))
+	ctx, op := conn.inst.StartOperation(ctx, trace.SpanKindClient, "NewReader", conn.keyAttrs(key)...)
 
 	r, err := conn.client.NewReader(ctx, key, nil)
 	if missing := asNotFound(err); missing != nil {
@@ -253,28 +340,24 @@ func (conn *connection) NewReader(ctx context.Context, key string) (io.ReadClose
 	}
 
 	if err != nil {
-		op.RecordError("failed to read blob", err)
+		conn.recordError(op, "failed to read blob", err)
 		op.End(ctx)
 
 		return nil, err
 	}
 
-	return &reader{r: r, ctx: ctx, op: op}, nil
+	return &reader{r: r, ctx: ctx, op: op, redacted: conn.redacted}, nil
 }
 
 // Write writes bytes representation of blob at key, with some optional options.
 //
 // It automatically handles tracing and error recording.
 func (conn *connection) Write(ctx context.Context, key string, value []byte, opts *OptionsWrite) error {
-	ctx, op := conn.inst.StartOperation(ctx, trace.SpanKindClient, "Write")
+	ctx, op := conn.inst.StartOperation(ctx, trace.SpanKindClient, "Write", conn.keyAttrs(key)...)
 	defer op.End(ctx)
 
-	op.SetAttributes(attrKeyKey.String(key))
-
 	err := conn.client.WriteAll(ctx, key, value, opts.writerOptions())
-	if err != nil {
-		op.RecordError("failed to write blob", err)
-	}
+	conn.recordError(op, "failed to write blob", err)
 
 	return err
 }
@@ -284,37 +367,32 @@ func (conn *connection) Write(ctx context.Context, key string, value []byte, opt
 // It automatically handles tracing and error recording, until the writer is
 // closed.
 func (conn *connection) NewWriter(ctx context.Context, key string, opts *OptionsWrite) (io.WriteCloser, error) {
-	ctx, op := conn.inst.StartOperation(ctx, trace.SpanKindClient, "NewWriter")
-	op.SetAttributes(attrKeyKey.String(key))
+	ctx, op := conn.inst.StartOperation(ctx, trace.SpanKindClient, "NewWriter", conn.keyAttrs(key)...)
 
 	w, err := conn.client.NewWriter(ctx, key, opts.writerOptions())
 	if err != nil {
-		op.RecordError("failed to write blob", err)
+		conn.recordError(op, "failed to write blob", err)
 		op.End(ctx)
 
 		return nil, err
 	}
 
-	return &writer{w: w, ctx: ctx, op: op}, nil
+	return &writer{w: w, ctx: ctx, op: op, redacted: conn.redacted}, nil
 }
 
 // Delete deletes existing blob at key.
 //
 // It automatically handles tracing and error recording.
 func (conn *connection) Delete(ctx context.Context, key string) error {
-	ctx, op := conn.inst.StartOperation(ctx, trace.SpanKindClient, "Delete")
+	ctx, op := conn.inst.StartOperation(ctx, trace.SpanKindClient, "Delete", conn.keyAttrs(key)...)
 	defer op.End(ctx)
-
-	op.SetAttributes(attrKeyKey.String(key))
 
 	err := conn.client.Delete(ctx, key)
 	if missing := asNotFound(err); missing != nil {
 		return missing
 	}
 
-	if err != nil {
-		op.RecordError("failed to delete blob", err)
-	}
+	conn.recordError(op, "failed to delete blob", err)
 
 	return err
 }

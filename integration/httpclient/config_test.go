@@ -254,6 +254,43 @@ func TestConfig_Sanitize(t *testing.T) {
 			),
 		},
 		{
+			name: "hedge delay and cap are preserved",
+			before: Config{
+				Endpoints:             []string{"https://api.tld"},
+				HedgeAfter:            200 * time.Millisecond,
+				MaxConcurrentRequests: 16,
+			},
+			after: Config{
+				Endpoints:             []string{"https://api.tld"},
+				Timeout:               10 * time.Second,
+				Failover:              FailoverIdempotent,
+				HedgeAfter:            200 * time.Millisecond,
+				MaxConcurrentRequests: 16,
+				urls:                  parsed("https://api.tld"),
+			},
+			err: nil,
+		},
+		{
+			name: "negative hedge delay and cap return an error each",
+			before: Config{
+				Endpoints:             []string{"https://api.tld"},
+				HedgeAfter:            -time.Millisecond,
+				MaxConcurrentRequests: -1,
+			},
+			after: Config{
+				Endpoints:             []string{"https://api.tld"},
+				Timeout:               10 * time.Second,
+				Failover:              FailoverIdempotent,
+				HedgeAfter:            -time.Millisecond,
+				MaxConcurrentRequests: -1,
+				urls:                  parsed("https://api.tld"),
+			},
+			err: errorstack.NewValidation(
+				errorstack.Entry{Message: "Must not be negative", Path: []any{"config", "hedge_after"}},
+				errorstack.Entry{Message: "Must not be negative", Path: []any{"config", "max_concurrent_requests"}},
+			),
+		},
+		{
 			name: "TLS with only CertPEM returns error",
 			before: Config{
 				Endpoints: []string{"https://api.tld"},

@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -396,4 +398,110 @@ func BenchmarkSetRequestAttributes(b *testing.B) {
 	for b.Loop() {
 		setRequestAttributes(op, e, http.StatusOK, 1)
 	}
+}
+
+// TestWithRelease pins when a response gives up what it holds: once, when its
+// body is closed or read to its end; at once when it has no body to read, or when
+// it switched protocols, whose body is left a connection the caller writes to.
+func TestWithRelease(t *testing.T) {
+	newResp := func(body io.ReadCloser) *http.Response {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Body:          body,
+			ContentLength: -1,
+			Request:       &http.Request{Method: http.MethodGet},
+		}
+	}
+
+	t.Run("read to its end", func(t *testing.T) {
+		var released atomic.Int32
+		resp := withRelease(newResp(io.NopCloser(strings.NewReader("abc"))), func() { released.Add(1) })
+
+		_, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Equal(t, int32(1), released.Load())
+
+		require.NoError(t, resp.Body.Close())
+		assert.Equal(t, int32(1), released.Load(), "released twice")
+	})
+
+	t.Run("closed unread", func(t *testing.T) {
+		var released atomic.Int32
+		resp := withRelease(newResp(io.NopCloser(strings.NewReader("abc"))), func() { released.Add(1) })
+
+		assert.Zero(t, released.Load(), "released before the body was done with")
+		require.NoError(t, resp.Body.Close())
+		require.NoError(t, resp.Body.Close())
+		assert.Equal(t, int32(1), released.Load())
+	})
+
+	t.Run("bodiless", func(t *testing.T) {
+		testcases := map[string]struct {
+			status int
+			method string
+			length int64
+		}{
+			"answer to HEAD": {status: http.StatusOK, method: http.MethodHead, length: 10},
+			"204":            {status: http.StatusNoContent, method: http.MethodGet, length: -1},
+			"zero length":    {status: http.StatusOK, method: http.MethodGet, length: 0},
+		}
+
+		for name, tc := range testcases {
+			t.Run(name, func(t *testing.T) {
+				var released atomic.Int32
+				resp := withRelease(&http.Response{
+					StatusCode:    tc.status,
+					Body:          io.NopCloser(strings.NewReader("")),
+					ContentLength: tc.length,
+					Request:       &http.Request{Method: tc.method},
+				}, func() { released.Add(1) })
+				defer resp.Body.Close()
+
+				assert.Equal(t, int32(1), released.Load())
+			})
+		}
+
+		var released atomic.Int32
+		resp := withRelease(newResp(http.NoBody), func() { released.Add(1) })
+		defer resp.Body.Close()
+
+		assert.Equal(t, int32(1), released.Load(), "no body")
+	})
+
+	t.Run("switching protocols", func(t *testing.T) {
+		client, server := net.Pipe()
+		defer server.Close()
+
+		// net/http hands an upgraded connection over as the body, which the
+		// caller writes to as well: it is left as it is, and holds nothing.
+		var released atomic.Int32
+		resp := withRelease(&http.Response{
+			StatusCode:    http.StatusSwitchingProtocols,
+			Body:          client,
+			ContentLength: -1,
+			Request:       &http.Request{Method: http.MethodGet},
+		}, func() { released.Add(1) })
+
+		assert.Equal(t, int32(1), released.Load())
+
+		rw, ok := resp.Body.(io.ReadWriteCloser)
+		require.True(t, ok, "the upgraded connection can no longer be written to")
+
+		go func() {
+			buf := make([]byte, 4)
+			_, _ = io.ReadFull(server, buf)
+			_, _ = server.Write(buf)
+		}()
+
+		_, err := rw.Write([]byte("ping"))
+		require.NoError(t, err)
+
+		buf := make([]byte, 4)
+		_, err = io.ReadFull(rw, buf)
+		require.NoError(t, err)
+		assert.Equal(t, "ping", string(buf))
+
+		require.NoError(t, resp.Body.Close())
+		assert.Equal(t, int32(1), released.Load(), "released twice")
+	})
 }
