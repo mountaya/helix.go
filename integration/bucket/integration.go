@@ -13,8 +13,12 @@ import (
 // empty.
 var errNotAccessible = errors.New("bucket is not accessible")
 
-// Ensure dependency complies to the integration.Dependency type.
-var _ integration.Dependency = dependency{}
+// Ensure dependency complies to the integration.Dependency type, and owned to the
+// Owned one.
+var (
+	_ integration.Dependency = dependency{}
+	_ Owned                  = owned{}
+)
 
 // dependency adapts a connection to integration.Dependency, and is what gets
 // registered with the Service.
@@ -30,13 +34,7 @@ type dependency struct {
 // Close tries to gracefully close the connection with the bucket. Only the first
 // call reaches the driver; a later one returns nil.
 func (d dependency) Close(ctx context.Context) error {
-	if err := d.conn.close(); err != nil {
-		return errorstack.Wrap(err, "Failed to gracefully close connection",
-			errorstack.WithExtension("reason", integration.NormalizeErrorMessage(err)),
-		)
-	}
-
-	return nil
+	return closeConnection(d.conn)
 }
 
 // CheckHealth reports whether the integration can reach the bucket, by listing
@@ -51,4 +49,29 @@ func (d dependency) CheckHealth(ctx context.Context) error {
 	}
 
 	return integration.Unhealthy(accessible(ctx, d.conn.client))
+}
+
+// owned is the Owned that Open hands its caller: the connection, along with the
+// Close that a connected bucket keeps from its caller. It has no CheckHealth, so
+// that nothing mistakes it for a dependency of a Service.
+type owned struct {
+	*connection
+}
+
+// Close tries to gracefully close the connection with the bucket. Only the first
+// call reaches the driver; a later one returns nil.
+func (o owned) Close() error {
+	return closeConnection(o.connection)
+}
+
+// closeConnection closes conn, and reports a failure of the driver's as an error
+// whose "reason" extension carries the driver's message.
+func closeConnection(conn *connection) error {
+	if err := conn.close(); err != nil {
+		return errorstack.Wrap(err, "Failed to gracefully close connection",
+			errorstack.WithExtension("reason", integration.NormalizeErrorMessage(err)),
+		)
+	}
+
+	return nil
 }

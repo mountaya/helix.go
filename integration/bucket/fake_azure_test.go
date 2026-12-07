@@ -7,14 +7,21 @@ import (
 	"fmt"
 	"html"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 )
 
+// azureCurrentVersion is the version id the fake lists the current version of
+// every blob with, in a store keeping versions. A delete of the blob keeps the
+// version under that id, a previous version then.
+const azureCurrentVersion = "2024-01-02T03:04:05.0000000Z"
+
 // newFakeAzure starts a Blob service fakeStore, the account in its path, answering
-// the requests a Bucket makes: listing the container, in one page, asking for a
-// blob (HEAD), and reading one, whole or by range.
+// the requests a Bucket makes: listing the container, in one page, with the
+// versions and snapshots the store keeps when asked, asking for a blob (HEAD),
+// reading one, whole or by range, and deleting one, a version or a snapshot.
 func newFakeAzure(t *testing.T) *fakeStore {
 	t.Helper()
 
@@ -27,6 +34,8 @@ func newFakeAzure(t *testing.T) *fakeStore {
 			listAzure(store, rw, req, status)
 		case len(segments) < 3:
 			writeAzureError(rw, http.StatusBadRequest, "InvalidUri", "The requested URI does not represent any resource on the server.")
+		case req.Method == http.MethodDelete:
+			deleteAzure(store, rw, req, segments[2], status)
 		case req.Method == http.MethodHead:
 			content, ok := store.blob(segments[2])
 			if !ok {
@@ -51,31 +60,106 @@ func newFakeAzure(t *testing.T) *fakeStore {
 	})
 }
 
-// listAzure answers a List Blobs request with every blob under its prefix.
+// listAzure answers a List Blobs request with every blob under its prefix and,
+// when the request includes them, the versions and the snapshots the store keeps.
+// In a store keeping versions, a blob is listed as its current version.
 func listAzure(store *fakeStore, rw http.ResponseWriter, req *http.Request, status int) {
 	if status != http.StatusOK {
 		writeAzureStatusError(rw, status)
 		return
 	}
 
+	prefix := req.URL.Query().Get("prefix")
+	include := strings.Split(req.URL.Query().Get("include"), ",")
+	versions := slices.Contains(include, "versions")
+	snapshots := slices.Contains(include, "snapshots")
+
 	// The listing must hold a Blobs element, even an empty one: the driver reads
 	// the segment it stands for unconditionally.
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="utf-8"?><EnumerationResults ContainerName="my-container"><Blobs>`)
 
-	for _, key := range store.keys(req.URL.Query().Get("prefix")) {
+	for _, key := range store.keys(prefix) {
 		content, _ := store.blob(key)
 		sum := md5.Sum([]byte(content))
 
-		fmt.Fprintf(&b, `<Blob><Name>%s</Name><Properties><Last-Modified>%s</Last-Modified><Etag>%s</Etag>`+
+		var version string
+		if versions && store.isVersioned() {
+			version = `<VersionId>` + azureCurrentVersion + `</VersionId><IsCurrentVersion>true</IsCurrentVersion>`
+		}
+
+		fmt.Fprintf(&b, `<Blob><Name>%s</Name>%s<Properties><Last-Modified>%s</Last-Modified><Etag>%s</Etag>`+
 			`<Content-Length>%d</Content-Length><Content-MD5>%s</Content-MD5><BlobType>BlockBlob</BlobType></Properties></Blob>`,
-			html.EscapeString(key), fakeModTime.Format(http.TimeFormat), azureETag(content), len(content), base64.StdEncoding.EncodeToString(sum[:]))
+			html.EscapeString(key), version, fakeModTime.Format(http.TimeFormat), azureETag(content), len(content), base64.StdEncoding.EncodeToString(sum[:]))
+	}
+
+	for _, v := range store.kept(prefix) {
+		var id string
+		switch {
+		case v.snapshot && snapshots:
+			id = `<Snapshot>` + html.EscapeString(v.id) + `</Snapshot>`
+		case !v.snapshot && versions:
+			id = `<VersionId>` + html.EscapeString(v.id) + `</VersionId>`
+		default:
+			continue
+		}
+
+		fmt.Fprintf(&b, `<Blob><Name>%s</Name>%s<Properties><Last-Modified>%s</Last-Modified>`+
+			`<Content-Length>0</Content-Length><BlobType>BlockBlob</BlobType></Properties></Blob>`,
+			html.EscapeString(v.key), id, fakeModTime.Format(http.TimeFormat))
 	}
 
 	b.WriteString(`</Blobs><NextMarker></NextMarker></EnumerationResults>`)
 
 	rw.Header().Set("Content-Type", "application/xml")
 	fmt.Fprint(rw, b.String())
+}
+
+// deleteAzure answers a Delete Blob request for the blob at key: of the snapshot
+// or the version the query names, or of the blob itself, which Blob Storage
+// refuses while it has snapshots, unless the request deletes them with it. A held
+// version is refused as Blob Storage refuses one under a legal hold or a
+// retention policy, and one the store does not hold is not found.
+//
+// A version id naming a current version is refused too, whatever Blob Storage
+// would make of it: a driver deleting one by its id, rather than through its
+// blob, fails the test.
+func deleteAzure(store *fakeStore, rw http.ResponseWriter, req *http.Request, key string, status int) {
+	if status != http.StatusOK {
+		writeAzureStatusError(rw, status)
+		return
+	}
+
+	query := req.URL.Query()
+	withSnapshots := req.Header.Get("x-ms-delete-snapshots") == "include"
+
+	var answer fakeDelete
+	switch {
+	case query.Get("snapshot") != "":
+		answer = store.deleteKept(key, query.Get("snapshot"), true)
+	case query.Get("versionid") == azureCurrentVersion && store.isCurrent(key):
+		writeAzureError(rw, http.StatusBadRequest, "InvalidQueryParameterValue", "The fake deletes a current version through its blob.")
+		return
+	case query.Get("versionid") != "":
+		answer = store.deleteKept(key, query.Get("versionid"), false)
+	case store.hasSnapshots(key) && !withSnapshots:
+		writeAzureError(rw, http.StatusConflict, "SnapshotsPresent", "This operation is not permitted because the blob has snapshots.")
+		return
+	default:
+		answer = store.deleteCurrent(key, azureCurrentVersion)
+		if answer == fakeDeleted && withSnapshots {
+			store.dropSnapshots(key)
+		}
+	}
+
+	switch answer {
+	case fakeDeleted:
+		rw.WriteHeader(http.StatusAccepted)
+	case fakeMissing:
+		writeAzureError(rw, http.StatusNotFound, "BlobNotFound", "The specified blob does not exist.")
+	case fakeRefused:
+		writeAzureError(rw, http.StatusConflict, "BlobImmutableDueToPolicy", "This operation is not permitted as the blob is immutable due to a policy.")
+	}
 }
 
 // readAzure answers a Get Blob request for the blob at key, with the range it

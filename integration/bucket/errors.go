@@ -147,3 +147,126 @@ func (e *rangeError) Unwrap() []error {
 
 	return []error{kind, e.cause}
 }
+
+// ErrDeleteRefused is the error DeletePrefix reports when the storage service
+// refuses to delete a version under the prefix, and would refuse it again: a
+// version under a legal hold or a retention period, or one the credentials may
+// not delete. Unlike a failure on the way, which a later call may get past, a
+// retry deletes nothing more until whatever protects the version is lifted. The
+// error returned wraps it, alongside the provider's own error when there is one,
+// so test for it with errors.Is:
+//
+//	deleted, err := b.DeletePrefix(ctx, prefix)
+//	switch {
+//	case errors.Is(err, bucket.ErrDeleteRefused):
+//	  // A version under prefix is protected: a retry would be refused too.
+//	case err != nil:
+//	  // The deletion failed on the way: a retry may get further.
+//	}
+//
+// Each cloud driver reads it from its provider's answer: S3 answering a version
+// of a batch delete with AccessDenied, or with InvalidRequest, as MinIO does for
+// a version it locks; Cloud Storage answering 403 Forbidden; Blob Storage
+// answering 403 Forbidden, or BlobImmutableDueToPolicy. The local driver never
+// reports it.
+var ErrDeleteRefused = errors.New("storage service refused to delete a blob version")
+
+// refusedError is a provider's error refusing to delete a version, marked as
+// ErrDeleteRefused: what Cloud Storage and Blob Storage, asked a request per
+// version, answer the request with when they refuse it. It keeps the provider's
+// error in the chain and its message as its own, as notFoundError does.
+type refusedError struct {
+	cause error
+}
+
+// Error returns the provider's message.
+func (e *refusedError) Error() string {
+	return e.cause.Error()
+}
+
+// Unwrap returns both ErrDeleteRefused and the provider's error, so that
+// errors.Is and errors.As reach either.
+func (e *refusedError) Unwrap() []error {
+	return []error{ErrDeleteRefused, e.cause}
+}
+
+// batchDeleteError is S3 answering a batch delete of DeletePrefix with an error
+// for some of the versions the request named, one per version it kept. It counts
+// the versions it refused (ErrDeleteRefused) apart from those it failed on, and
+// keeps one in the provider's words, key and version included: the first it
+// refused when there is one, and the first it failed on otherwise.
+type batchDeleteError struct {
+
+	// refused and failed are how many versions the service kept, refusing them or
+	// failing on them, of the asked the request named.
+	refused int
+	failed  int
+	asked   int
+
+	// code and message are the provider's words for the version kept, and key
+	// and version which version it was.
+	code    string
+	message string
+	key     string
+	version string
+}
+
+// keep counts one version the service kept, as refused when refused is set, and
+// keeps the provider's words for it when they are the first of a refusal, or the
+// first at all.
+func (e *batchDeleteError) keep(code, message, key, version string, refused bool) {
+	first := e.refused+e.failed == 0 || (refused && e.refused == 0)
+	if refused {
+		e.refused++
+	} else {
+		e.failed++
+	}
+
+	if first {
+		e.code, e.message, e.key, e.version = code, message, key, version
+	}
+}
+
+// Error says how many versions were kept, then why one was, and which it was.
+func (e *batchDeleteError) Error() string {
+	return e.summary() + ": " + e.code + ": " + e.message +
+		" (key " + strconv.Quote(e.key) + ", version " + strconv.Quote(e.version) + ")"
+}
+
+// summary returns the counts alone, which name nothing a connection that redacts
+// its identifiers keeps out of its telemetry: the code and the message are the
+// service's words, which a service that is not the caller's may fill with
+// anything.
+func (e *batchDeleteError) summary() string {
+	var b strings.Builder
+	b.WriteString("storage service ")
+
+	if e.refused > 0 {
+		b.WriteString("refused to delete ")
+		b.WriteString(strconv.Itoa(e.refused))
+
+		if e.failed > 0 {
+			b.WriteString(" and failed to delete ")
+			b.WriteString(strconv.Itoa(e.failed))
+		}
+	} else {
+		b.WriteString("failed to delete ")
+		b.WriteString(strconv.Itoa(e.failed))
+	}
+
+	b.WriteString(" of ")
+	b.WriteString(strconv.Itoa(e.asked))
+	b.WriteString(" blob versions")
+
+	return b.String()
+}
+
+// Unwrap returns ErrDeleteRefused when the service refused a version, and nil
+// when it only failed on some, which another request may delete.
+func (e *batchDeleteError) Unwrap() error {
+	if e.refused > 0 {
+		return ErrDeleteRefused
+	}
+
+	return nil
+}

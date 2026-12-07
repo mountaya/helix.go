@@ -3,19 +3,23 @@ package bucket
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strings"
 
 	"github.com/mountaya/helix.go/errorstack"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	azblobblob "github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
 	"go.opentelemetry.io/otel/attribute"
 	"gocloud.dev/blob"
 	"gocloud.dev/blob/azureblob"
+	"gocloud.dev/gcerrors"
 )
 
 // DriverAzure uses Azure Blob Storage. Config.Bucket is the container.
@@ -154,6 +158,45 @@ func (d DriverAzure) open(ctx context.Context, bucket string, transport http.Rou
 	return b, nil, nil
 }
 
+// errorCode returns the code the Go CDK gives a Blob Storage error: from the
+// error code Blob Storage answered with, then from a 404 Not Found, then from a
+// host that does not resolve, which the public service of an account that does
+// not exist leaves.
+func (DriverAzure) errorCode(err error) gcerrors.ErrorCode {
+	if respErr, ok := errors.AsType[*azcore.ResponseError](err); ok {
+		switch bloberror.Code(respErr.ErrorCode) {
+		case bloberror.AuthenticationFailed:
+			return gcerrors.PermissionDenied
+		case bloberror.BlobAlreadyExists, bloberror.ConditionNotMet,
+			bloberror.TargetConditionNotMet, bloberror.SourceConditionNotMet:
+			return gcerrors.FailedPrecondition
+		case bloberror.BlobNotFound:
+			return gcerrors.NotFound
+		}
+
+		if respErr.StatusCode == http.StatusNotFound {
+			return gcerrors.NotFound
+		}
+	}
+
+	if strings.Contains(err.Error(), "no such host") {
+		return gcerrors.NotFound
+	}
+
+	return gcerrors.Unknown
+}
+
+// azureRefused reports whether err is Blob Storage refusing to delete a blob, a
+// version or a snapshot (ErrDeleteRefused): BlobImmutableDueToPolicy, which it
+// answers for one under a retention policy or a legal hold, or a 403 Forbidden,
+// for a credential that may not delete it. The listing before it was answered,
+// so the credential reaches the container.
+func azureRefused(err error) bool {
+	respErr, ok := errors.AsType[*azcore.ResponseError](err)
+	return ok && (respErr.StatusCode == http.StatusForbidden ||
+		bloberror.Code(respErr.ErrorCode) == bloberror.BlobImmutableDueToPolicy)
+}
+
 // rangeNotSatisfiable reports whether err is Blob Storage refusing a range that
 // starts past the blob's last byte, which it answers with the error code
 // InvalidRange.
@@ -179,6 +222,155 @@ func (DriverAzure) etag(obj *blob.ListObject) string {
 	return quoteETag(string(*item.Properties.ETag))
 }
 
+// azureVersion is a blob, a version of one or a snapshot of one, as a listing
+// that includes versions and snapshots lists it. current tells the current
+// version of a blob apart from the same version once a delete has made it a
+// previous one, and modified a blob written again apart from the one deleted, in
+// a container that keeps no versions.
+type azureVersion struct {
+	name     string
+	version  string
+	snapshot string
+	current  bool
+	modified int64
+}
+
+// deletePrefix lists every blob under prefix with its versions and snapshots, a
+// page at a time, and deletes each: a snapshot by its time, a previous version by
+// its id, and a blob itself, its snapshots with it. In a container that keeps
+// versions, deleting a blob makes its current version a previous one, which the
+// next round lists and deletes by its id. A version or a snapshot found already
+// gone was deleted by someone else, and is not counted. One Blob Storage refuses
+// to delete fails the deletion as refused (azureRefused).
+//
+// The account key may do both, so it needs nothing more.
+func (DriverAzure) deletePrefix(ctx context.Context, b *blob.Bucket, _, prefix string) (int, error) {
+	var client *container.Client
+	if !b.As(&client) {
+		return 0, errHandover
+	}
+
+	stored, err := storedPrefix(ctx, b, prefix, func(as func(any) bool) (string, bool) {
+		var opts *container.ListBlobsHierarchyOptions
+		if !as(&opts) || opts.Prefix == nil {
+			return "", false
+		}
+
+		return *opts.Prefix, true
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	list := func(ctx context.Context) ([]azureVersion, error) {
+		pager := client.NewListBlobsFlatPager(&container.ListBlobsFlatOptions{
+			Prefix:     &stored,
+			MaxResults: new(int32(deletePage)),
+			Include:    container.ListBlobsInclude{Versions: true, Snapshots: true},
+		})
+
+		page, err := pager.NextPage(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		var found []azureVersion
+		if page.Segment == nil {
+			return found, nil
+		}
+
+		for _, item := range page.Segment.BlobItems {
+			v := azureVersion{
+				name:     deref(item.Name),
+				version:  deref(item.VersionID),
+				snapshot: deref(item.Snapshot),
+				current:  item.IsCurrentVersion != nil && *item.IsCurrentVersion,
+			}
+
+			if item.Properties != nil {
+				v.modified = modifiedAt(item.Properties.LastModified)
+			}
+
+			found = append(found, v)
+		}
+
+		return found, nil
+	}
+
+	// The snapshots and the previous versions go before the blobs, so that each
+	// is deleted, and counted, on its own rather than along with its blob.
+	del := func(ctx context.Context, found []azureVersion) (int, error) {
+		var deleted int
+		for _, blobs := range []bool{false, true} {
+			for _, v := range found {
+				if v.isBlob() != blobs {
+					continue
+				}
+
+				err := v.delete(ctx, client)
+				switch {
+				case bloberror.HasCode(err, bloberror.BlobNotFound):
+					continue
+				case azureRefused(err):
+					return deleted, &refusedError{cause: err}
+				case err != nil:
+					return deleted, err
+				}
+
+				deleted++
+			}
+		}
+
+		return deleted, nil
+	}
+
+	return deleteRounds(ctx, list, del)
+}
+
+// isBlob reports whether v is a blob itself, which a delete names by its name
+// alone: a blob of a container that keeps no versions, or the current version of
+// one that does. A current version is never deleted by its id: Blob Storage
+// deletes the blob instead, which keeps the version as a previous one.
+func (v azureVersion) isBlob() bool {
+	return v.snapshot == "" && (v.version == "" || v.current)
+}
+
+// delete deletes v from the container client reaches: a snapshot by its time, a
+// previous version by its id, and a blob by its name, with its snapshots.
+func (v azureVersion) delete(ctx context.Context, client *container.Client) error {
+	target := client.NewBlobClient(v.name)
+
+	var (
+		opts *azblobblob.DeleteOptions
+		err  error
+	)
+
+	switch {
+	case v.snapshot != "":
+		target, err = target.WithSnapshot(v.snapshot)
+	case !v.isBlob():
+		target, err = target.WithVersionID(v.version)
+	default:
+		opts = &azblobblob.DeleteOptions{DeleteSnapshots: new(azblobblob.DeleteSnapshotsOptionTypeInclude)}
+	}
+
+	if err != nil {
+		return err
+	}
+
+	_, err = target.Delete(ctx, opts)
+	return err
+}
+
+// deref returns the string s points to, or the empty string when it is nil.
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+
+	return *s
+}
+
 // newContainerClient returns the client of the container named name that d
 // describes, built from d and from nothing else: the shared key of the account,
 // and the container's URL under Endpoint, or under the account's public Blob
@@ -189,7 +381,8 @@ func (DriverAzure) etag(obj *blob.ListObject) string {
 // cannot carry a query of its own into the URL.
 //
 // A transport replaces the one the SDK builds for itself, so that every request
-// its pipeline sends, a retry included, goes through it.
+// its pipeline sends, a retry included, goes through it, and none follows a
+// redirect (newHTTPClient).
 func newContainerClient(d DriverAzure, name string, transport http.RoundTripper) (*container.Client, error) {
 	cred, err := container.NewSharedKeyCredential(d.AccountName, d.AccountKey)
 	if err != nil {
@@ -209,7 +402,7 @@ func newContainerClient(d DriverAzure, name string, transport http.RoundTripper)
 	var opts *container.ClientOptions
 	if transport != nil {
 		opts = &container.ClientOptions{}
-		opts.Transport = &http.Client{Transport: transport}
+		opts.Transport = newHTTPClient(transport)
 	}
 
 	return container.NewClientWithSharedKeyCredential(containerURL, cred, opts)

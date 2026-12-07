@@ -13,6 +13,7 @@ import (
 
 	"go.opentelemetry.io/otel/attribute"
 	"gocloud.dev/blob"
+	"gocloud.dev/gcerrors"
 )
 
 // Driver is the storage provider a Bucket is backed by, together with everything
@@ -43,10 +44,25 @@ type Driver interface {
 	// close once the bucket is closed, or nil when there is nothing.
 	//
 	// transport is Config.Transport: when it is not nil, a cloud driver sends every
-	// request through it, and no other. The local driver sends none.
+	// request through it, and no other, under the client newHTTPClient builds. The
+	// local driver sends none.
 	//
 	// ctx bounds the opening only: nothing open builds may keep it.
 	open(ctx context.Context, bucket string, transport http.RoundTripper) (*blob.Bucket, io.Closer, error)
+
+	// deletePrefix deletes every blob of b whose key starts with prefix, and every
+	// earlier version of each the provider keeps, as Bucket.DeletePrefix
+	// describes, and returns how many it deleted. b is the bucket open returned,
+	// under Config.Subfolder when it is set; bucket is its name, and prefix is
+	// not empty.
+	deletePrefix(ctx context.Context, b *blob.Bucket, bucket, prefix string) (int, error)
+
+	// errorCode returns the code of err, a failure of a call the driver made with
+	// its provider's own client, past the Go CDK, which codes the failures of its
+	// own calls alone: the code the Go CDK gives the same failure when it makes
+	// the call, or Unknown when err carries nothing it reads. A connection that
+	// redacts its identifiers records it (redact).
+	errorCode(err error) gcerrors.ErrorCode
 
 	// rangeNotSatisfiable reports whether err is the provider refusing a range
 	// read because the range starts past the blob's last byte: an HTTP 416, which
@@ -63,6 +79,22 @@ type Driver interface {
 	// HTTP ETag header quotes one, or the empty string when the provider's listing
 	// carries none.
 	etag(obj *blob.ListObject) string
+}
+
+// newHTTPClient returns the HTTP client a cloud driver sends its requests with
+// when Config.Transport is set: one sending through transport, and following no
+// redirect (refuseRedirect).
+func newHTTPClient(transport http.RoundTripper) *http.Client {
+	return &http.Client{Transport: transport, CheckRedirect: refuseRedirect}
+}
+
+// refuseRedirect is the redirect policy of every HTTP client a cloud driver
+// builds around Config.Transport: no redirect is followed. The 3xx response is
+// handed to the provider's SDK, which fails the request with it, so that no
+// request goes where the storage service points rather than where the driver
+// sent it.
+func refuseRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 // isNil reports whether d holds no driver: nil itself, or a nil pointer to one,

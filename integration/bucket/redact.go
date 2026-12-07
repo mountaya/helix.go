@@ -3,8 +3,6 @@ package bucket
 import (
 	"errors"
 
-	"github.com/mountaya/helix.go/integration"
-
 	"gocloud.dev/gcerrors"
 )
 
@@ -26,31 +24,37 @@ func (e *redactedError) Error() string {
 }
 
 // redact returns what a connection that redacts its identifiers records of err:
-// the text of this package's own range errors, which hold numbers alone, and
-// otherwise the code the Go CDK gives the failure, such as "blob operation failed
-// (code=NotFound)".
-func redact(err error) error {
+// the text of this package's own errors, which hold numbers alone or nothing
+// variable, the counts alone of a batch delete the storage service kept versions
+// of, the text of ErrDeleteRefused alone for a version Cloud Storage or Blob
+// Storage refused, and otherwise the code of the failure (codeOf), such as "blob
+// operation failed (code=NotFound)". d is the driver whose provider failed.
+func redact(err error, d Driver) error {
 	if rangeErr, ok := errors.AsType[*rangeError](err); ok {
 		return &redactedError{text: rangeErr.Error()}
 	}
 
-	if errors.Is(err, errRangeIgnored) {
-		return &redactedError{text: errRangeIgnored.Error()}
+	if kept, ok := errors.AsType[*batchDeleteError](err); ok {
+		return &redactedError{text: kept.summary()}
 	}
 
-	return &redactedError{text: "blob operation failed (code=" + gcerrors.Code(err).String() + ")"}
+	for _, own := range []error{errRangeIgnored, errStillListed, errHandover, ErrDeleteRefused} {
+		if errors.Is(err, own) {
+			return &redactedError{text: own.Error()}
+		}
+	}
+
+	return &redactedError{text: "blob operation failed (code=" + codeOf(err, d).String() + ")"}
 }
 
-// recordError records err on op under msg, as op.RecordError does: as it is, or,
-// when redacted is set, as redact makes it. A nil err records nothing.
-func recordError(op *integration.Operation, msg string, err error, redacted bool) {
-	if err == nil {
-		return
+// codeOf returns the code of err: the one the Go CDK gave it, which it gives the
+// failures of its own calls and an ended context, or, when it gave none, the one
+// d reads from it, which the failure of a call d made with its provider's own
+// client needs (Driver.errorCode).
+func codeOf(err error, d Driver) gcerrors.ErrorCode {
+	if code := gcerrors.Code(err); code != gcerrors.Unknown {
+		return code
 	}
 
-	if redacted {
-		err = redact(err)
-	}
-
-	op.RecordError(msg, err)
+	return d.errorCode(err)
 }

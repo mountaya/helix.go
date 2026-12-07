@@ -565,8 +565,10 @@ func (rt *recordingTransport) requests() []string {
 
 // TestConnect_Transport pins Config.Transport for every cloud driver: every
 // request the store receives — the listing of Connect, Exists, a range read, a
-// listing and, for Google Cloud, the exchange of the key for a token — went
-// through the transport, so that none can reach a destination it refuses.
+// listing, a deletion under a prefix, which reaches past the Go CDK to the
+// provider's own client, and, for Google Cloud, the exchange of the key for a
+// token — went through the transport, so that none can reach a destination it
+// refuses.
 func TestConnect_Transport(t *testing.T) {
 	for _, cloud := range cloudCases() {
 		t.Run(cloud.name, func(t *testing.T) {
@@ -574,6 +576,7 @@ func TestConnect_Transport(t *testing.T) {
 
 			store := cloud.fake(t)
 			store.put("blob", rangeBlob)
+			store.put("old/blob", rangeBlob)
 
 			transport := &recordingTransport{}
 			cfg := cloud.config(t, store.URL)
@@ -588,7 +591,11 @@ func TestConnect_Transport(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "01", string(data))
 
-			assert.Equal(t, []string{"blob"}, keysOf(collect(t, b, "")))
+			assert.Equal(t, []string{"blob", "old/blob"}, keysOf(collect(t, b, "")))
+
+			deleted, err := b.DeletePrefix(t.Context(), "old/")
+			require.NoError(t, err)
+			assert.Equal(t, 1, deleted)
 
 			var received []string
 			for _, req := range store.requests("/") {
@@ -597,6 +604,44 @@ func TestConnect_Transport(t *testing.T) {
 
 			require.NotEmpty(t, received)
 			assert.ElementsMatch(t, received, transport.requests(), "a request reached the store without going through the transport")
+		})
+	}
+}
+
+// TestConnect_TransportRefusesRedirects pins, for every cloud driver, that a
+// connection sending through a Transport follows no redirect: a storage service
+// answering one fails the request, Connect's listing, a read or a deletion, and
+// nothing reaches where it points, a decoy failing the test on any request.
+func TestConnect_TransportRefusesRedirects(t *testing.T) {
+	for _, cloud := range cloudCases() {
+		t.Run(cloud.name, func(t *testing.T) {
+			decoy := newDecoy(t)
+
+			store := cloud.fake(t)
+			store.put("a/1", "one")
+			store.redirectTo(decoy.URL)
+
+			cfg := cloud.config(t, store.URL)
+			cfg.Transport = &recordingTransport{}
+
+			svc, _ := servicetest.New(t)
+
+			_, err := Connect(t.Context(), svc, cfg)
+			assertServiceUnavailable(t, err, "Failed to reach bucket")
+
+			cfg.Name = "optional"
+			cfg.Optional = true
+
+			b, err := Connect(t.Context(), svc, cfg)
+			require.NoError(t, err)
+
+			_, err = b.Read(t.Context(), "a/1")
+			require.Error(t, err)
+			assert.False(t, IsNotFound(err))
+
+			_, err = b.DeletePrefix(t.Context(), "a/")
+			require.Error(t, err)
+			assert.Equal(t, []string{"a/1"}, store.keys(""))
 		})
 	}
 }

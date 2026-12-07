@@ -63,12 +63,21 @@ func encodeKey(t *testing.T, fields map[string]string) string {
 	return string(encoded)
 }
 
+// gcsLiveGeneration is the generation of every blob the fake holds: the live one.
+// The generations it keeps beside them are its earlier, noncurrent ones.
+const gcsLiveGeneration = "1"
+
+// gcsObjectPath is where the JSON API reaches an object of the bucket, its name
+// following.
+const gcsObjectPath = "/storage/v1/b/my-bucket/o/"
+
 // newFakeGCS starts a Cloud Storage fakeStore serving the token endpoint a key's
-// token_uri names — at "/token" — the JSON API listing a bucket, in one page, and
-// asking for an object, and the XML API reading one, whole or by range. The token
-// it issues for an assertion is "token-for-<email>", the email being the
-// assertion's issuer, so that a request's Authorization tells which key it was
-// authorized with.
+// token_uri names — at "/token" — the JSON API listing a bucket, in one page,
+// with its noncurrent generations when asked, asking for an object and deleting a
+// generation of one, and the XML API reading one, whole or by range. The token it
+// issues for an assertion is "token-for-<email>", the email being the assertion's
+// issuer, so that a request's Authorization tells which key it was authorized
+// with.
 func newFakeGCS(t *testing.T) *fakeStore {
 	t.Helper()
 
@@ -84,6 +93,8 @@ func newFakeGCS(t *testing.T) *fakeStore {
 
 			rw.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(rw, `{"access_token":"token-for-%s","token_type":"Bearer","expires_in":3600}`, issuer)
+		case req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, gcsObjectPath):
+			deleteGCS(store, rw, req, status)
 		case strings.HasPrefix(req.URL.Path, "/storage/v1/"):
 			listGCS(store, rw, req, status)
 		default:
@@ -98,47 +109,61 @@ func newFakeGCS(t *testing.T) *fakeStore {
 
 // gcsObject is an object as the JSON API lists it.
 type gcsObject struct {
-	Kind    string `json:"kind"`
-	Name    string `json:"name"`
-	Bucket  string `json:"bucket"`
-	Size    string `json:"size"`
-	Updated string `json:"updated"`
-	MD5Hash string `json:"md5Hash"`
-	ETag    string `json:"etag"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	Bucket     string `json:"bucket"`
+	Generation string `json:"generation"`
+	Size       string `json:"size"`
+	Updated    string `json:"updated"`
+	MD5Hash    string `json:"md5Hash,omitempty"`
+	ETag       string `json:"etag,omitempty"`
 }
 
 // listGCS answers a JSON API request: a listing, with every object under its
-// prefix, or a request for one object, which is Exists asking for a blob, which
+// prefix, and the noncurrent generations the store keeps when it asks for
+// versions, or a request for one object, which is Exists asking for a blob, which
 // the fake never holds.
 func listGCS(store *fakeStore, rw http.ResponseWriter, req *http.Request, status int) {
-	rw.Header().Set("Content-Type", "application/json")
-
 	if strings.Contains(req.URL.Path, "/o/") {
-		rw.WriteHeader(http.StatusNotFound)
-		fmt.Fprint(rw, `{"error":{"code":404,"message":"No such object."}}`)
+		writeGCSJSONError(rw, http.StatusNotFound)
 		return
 	}
 
 	if status != http.StatusOK {
-		rw.WriteHeader(status)
-		fmt.Fprintf(rw, `{"error":{"code":%d,"message":"%s"}}`, status, http.StatusText(status))
+		writeGCSJSONError(rw, status)
 		return
 	}
 
+	prefix := req.URL.Query().Get("prefix")
+
 	items := []gcsObject{}
-	for _, key := range store.keys(req.URL.Query().Get("prefix")) {
+	for _, key := range store.keys(prefix) {
 		content, _ := store.blob(key)
 		sum := md5.Sum([]byte(content))
 
 		items = append(items, gcsObject{
-			Kind:    "storage#object",
-			Name:    key,
-			Bucket:  "my-bucket",
-			Size:    strconv.Itoa(len(content)),
-			Updated: fakeModTime.Format(time.RFC3339),
-			MD5Hash: base64.StdEncoding.EncodeToString(sum[:]),
-			ETag:    gcsETag(content),
+			Kind:       "storage#object",
+			Name:       key,
+			Bucket:     "my-bucket",
+			Generation: gcsLiveGeneration,
+			Size:       strconv.Itoa(len(content)),
+			Updated:    fakeModTime.Format(time.RFC3339),
+			MD5Hash:    base64.StdEncoding.EncodeToString(sum[:]),
+			ETag:       gcsETag(content),
 		})
+	}
+
+	if req.URL.Query().Get("versions") == "true" {
+		for _, v := range store.kept(prefix) {
+			items = append(items, gcsObject{
+				Kind:       "storage#object",
+				Name:       v.key,
+				Bucket:     "my-bucket",
+				Generation: v.id,
+				Size:       "0",
+				Updated:    fakeModTime.Format(time.RFC3339),
+			})
+		}
 	}
 
 	body, err := json.Marshal(map[string]any{"kind": "storage#objects", "items": items})
@@ -147,7 +172,43 @@ func listGCS(store *fakeStore, rw http.ResponseWriter, req *http.Request, status
 		return
 	}
 
+	rw.Header().Set("Content-Type", "application/json")
 	_, _ = rw.Write(body)
+}
+
+// deleteGCS answers a JSON API delete of the generation of the object the path
+// names: 204 once deleted, 404 when there is no such generation, and 403 when it
+// is held.
+func deleteGCS(store *fakeStore, rw http.ResponseWriter, req *http.Request, status int) {
+	if status != http.StatusOK {
+		writeGCSJSONError(rw, status)
+		return
+	}
+
+	name := strings.TrimPrefix(req.URL.Path, gcsObjectPath)
+
+	var answer fakeDelete
+	if generation := req.URL.Query().Get("generation"); generation == gcsLiveGeneration {
+		answer = store.deleteCurrent(name, generation)
+	} else {
+		answer = store.deleteKept(name, generation, false)
+	}
+
+	switch answer {
+	case fakeDeleted:
+		rw.WriteHeader(http.StatusNoContent)
+	case fakeMissing:
+		writeGCSJSONError(rw, http.StatusNotFound)
+	case fakeRefused:
+		writeGCSJSONError(rw, http.StatusForbidden)
+	}
+}
+
+// writeGCSJSONError answers with status and an error of the JSON API.
+func writeGCSJSONError(rw http.ResponseWriter, status int) {
+	rw.Header().Set("Content-Type", "application/json")
+	rw.WriteHeader(status)
+	fmt.Fprintf(rw, `{"error":{"code":%d,"message":"%s"}}`, status, http.StatusText(status))
 }
 
 // readGCS answers an XML API read of the object at key, with the range it asks

@@ -18,10 +18,12 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"gocloud.dev/blob"
 	"gocloud.dev/blob/gcsblob"
+	"gocloud.dev/gcerrors"
 	"gocloud.dev/gcp"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
 )
 
@@ -161,6 +163,40 @@ func (d DriverGoogleCloud) open(ctx context.Context, bucket string, transport ht
 	return b, client, nil
 }
 
+// errorCode returns the code the Go CDK gives a Cloud Storage error: NotFound for
+// a missing object or bucket, and for a 403 Forbidden, which Cloud Storage also
+// answers for a resource that may not exist; then the code of a few other HTTP
+// statuses. The Go CDK reads a gRPC status last, which the HTTP client this
+// driver builds never answers with.
+func (DriverGoogleCloud) errorCode(err error) gcerrors.ErrorCode {
+	if errors.Is(err, storage.ErrObjectNotExist) || errors.Is(err, storage.ErrBucketNotExist) {
+		return gcerrors.NotFound
+	}
+
+	if apiErr, ok := errors.AsType[*googleapi.Error](err); ok {
+		switch apiErr.Code {
+		case http.StatusForbidden, http.StatusNotFound:
+			return gcerrors.NotFound
+		case http.StatusPreconditionFailed:
+			return gcerrors.FailedPrecondition
+		case http.StatusTooManyRequests:
+			return gcerrors.ResourceExhausted
+		}
+	}
+
+	return gcerrors.Unknown
+}
+
+// gcsRefused reports whether err is Cloud Storage refusing to delete a
+// generation (ErrDeleteRefused), which it answers 403 Forbidden for: a hold, a
+// retention policy or the object's own retention, or a service account that
+// may not delete it. The listing before it was answered, so the account reaches
+// the bucket.
+func gcsRefused(err error) bool {
+	apiErr, ok := errors.AsType[*googleapi.Error](err)
+	return ok && apiErr.Code == http.StatusForbidden
+}
+
 // rangeNotSatisfiable reports whether err is Cloud Storage answering 416 Range
 // Not Satisfiable, which it does for a range starting past the object's last
 // byte.
@@ -187,6 +223,84 @@ func (DriverGoogleCloud) etag(obj *blob.ListObject) string {
 	return quoteETag(attrs.Etag)
 }
 
+// gcsGeneration is a generation of an object, live or noncurrent, as a listing of
+// versions lists it. A generation is never reused, so it tells an object written
+// again apart from the one deleted.
+type gcsGeneration struct {
+	name       string
+	generation int64
+}
+
+// deletePrefix lists every generation under prefix, live and noncurrent, a page
+// at a time, and deletes each by its number, which removes it for good rather
+// than leave a noncurrent generation behind. A generation found already gone was
+// deleted by someone else, and is not counted. One Cloud Storage refuses to
+// delete fails the deletion as refused (gcsRefused).
+//
+// The service account needs storage.objects.list and storage.objects.delete.
+func (DriverGoogleCloud) deletePrefix(ctx context.Context, b *blob.Bucket, bucket, prefix string) (int, error) {
+	var client *storage.Client
+	if !b.As(&client) {
+		return 0, errHandover
+	}
+
+	stored, err := storedPrefix(ctx, b, prefix, func(as func(any) bool) (string, bool) {
+		var query *storage.Query
+		if !as(&query) {
+			return "", false
+		}
+
+		return query.Prefix, true
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	handle := client.Bucket(bucket)
+
+	list := func(ctx context.Context) ([]gcsGeneration, error) {
+		it := handle.Objects(ctx, &storage.Query{Prefix: stored, Versions: true})
+		it.PageInfo().MaxSize = deletePage
+
+		var found []gcsGeneration
+		for len(found) < deletePage {
+			attrs, err := it.Next()
+			if errors.Is(err, iterator.Done) {
+				break
+			}
+
+			if err != nil {
+				return nil, err
+			}
+
+			found = append(found, gcsGeneration{name: attrs.Name, generation: attrs.Generation})
+		}
+
+		return found, nil
+	}
+
+	del := func(ctx context.Context, found []gcsGeneration) (int, error) {
+		var deleted int
+		for _, g := range found {
+			err := handle.Object(g.name).Generation(g.generation).Delete(ctx)
+			switch {
+			case errors.Is(err, storage.ErrObjectNotExist):
+				continue
+			case gcsRefused(err):
+				return deleted, &refusedError{cause: err}
+			case err != nil:
+				return deleted, err
+			}
+
+			deleted++
+		}
+
+		return deleted, nil
+	}
+
+	return deleteRounds(ctx, list, del)
+}
+
 // newStorageClient returns the Cloud Storage client d describes, built from d and
 // from nothing else. Each option shuts out a source the library would otherwise
 // consult:
@@ -210,14 +324,15 @@ func (DriverGoogleCloud) etag(obj *blob.ListObject) string {
 // A transport carries both halves: the requests to Cloud Storage, under the
 // authorizing client, and the exchange of the key for a token, which the token
 // source makes with the HTTP client its context names (oauth2.HTTPClient), and
-// with http.DefaultClient when it names none.
+// with http.DefaultClient when it names none. Neither half follows a redirect
+// then (newHTTPClient).
 func newStorageClient(ctx context.Context, d DriverGoogleCloud, transport http.RoundTripper) (*storage.Client, error) {
 	ctx = context.WithoutCancel(ctx)
 
 	base := gcp.DefaultTransport()
 	if transport != nil {
 		base = transport
-		ctx = context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Transport: transport})
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, newHTTPClient(transport))
 	}
 
 	creds, err := google.CredentialsFromJSONWithType(ctx, []byte(d.CredentialsJSON), google.ServiceAccount, storage.ScopeReadWrite)
@@ -228,6 +343,10 @@ func newStorageClient(ctx context.Context, d DriverGoogleCloud, transport http.R
 	hc, err := gcp.NewHTTPClient(base, gcp.CredentialsTokenSource(creds))
 	if err != nil {
 		return nil, err
+	}
+
+	if transport != nil {
+		hc.CheckRedirect = refuseRedirect
 	}
 
 	endpoint, err := googleEndpoint(d)

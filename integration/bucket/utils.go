@@ -8,15 +8,16 @@ import (
 
 // Pre-computed attribute keys to avoid allocations on every call.
 //
-// Only the key, the prefix and the hedging of a read vary per operation. The
-// driver, bucket, subfolder, region and endpoint are fixed for the life of the
-// connection, so they are handed to the Instrument once and stamped by it rather
-// than rebuilt on every span.
+// Only the key, the prefix, the hedging of a read and the count of a delete vary
+// per operation. The driver, bucket, subfolder, region and endpoint are fixed for
+// the life of the connection, so they are handed to the Instrument once and
+// stamped by it rather than rebuilt on every span.
 var (
 	attrKeyKey           = integration.Key(identifier, "key")
 	attrKeyPrefix        = integration.Key(identifier, "prefix")
 	attrKeyHedgeSent     = integration.Key(identifier, "hedge.sent")
 	attrKeyHedgeAnswered = integration.Key(identifier, "hedge.answered")
+	attrKeyDeleted       = integration.Key(identifier, "deleted")
 	attrKeyBucket        = integration.Key(identifier, "bucket")
 	attrKeySubfolder     = integration.Key(identifier, "subfolder")
 	attrKeyEndpoint      = integration.Key(identifier, "endpoint")

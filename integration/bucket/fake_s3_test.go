@@ -3,6 +3,7 @@ package bucket
 import (
 	"crypto/md5"
 	"encoding/hex"
+	"encoding/xml"
 	"fmt"
 	"html"
 	"net/http"
@@ -20,9 +21,14 @@ import (
 // request asks for, so that a test of pagination needs only a few blobs.
 const fakeS3PageSize = 2
 
+// s3NullVersion is the version id S3 lists an object with in a bucket that keeps
+// no versions, which is how the fake lists every blob it holds.
+const s3NullVersion = "null"
+
 // newFakeS3 starts an S3-compatible fakeStore, addressed path-style, answering
 // the requests a Bucket makes: listing the bucket, a page of fakeS3PageSize keys
-// at most, asking for a blob (HEAD), and reading one, whole or by range.
+// at most, listing its versions and deleting a batch of them, asking for a blob
+// (HEAD), and reading one, whole or by range.
 func newFakeS3(t *testing.T) *fakeStore {
 	t.Helper()
 
@@ -30,6 +36,10 @@ func newFakeS3(t *testing.T) *fakeStore {
 		_, key, _ := strings.Cut(strings.TrimPrefix(req.URL.Path, "/"), "/")
 
 		switch {
+		case key == "" && req.Method == http.MethodPost && req.URL.Query().Has("delete"):
+			deleteS3Objects(store, rw, req, status)
+		case key == "" && req.URL.Query().Has("versions"):
+			listS3Versions(store, rw, req, status)
 		case key == "":
 			listS3(store, rw, req, status)
 		case req.Method == http.MethodHead:
@@ -89,6 +99,107 @@ func listS3(store *fakeStore, rw http.ResponseWriter, req *http.Request, status 
 	}
 
 	b.WriteString(`</ListBucketResult>`)
+
+	rw.Header().Set("Content-Type", "application/xml")
+	fmt.Fprint(rw, b.String())
+}
+
+// listS3Versions answers a ListObjectVersions request with what the store holds
+// under its prefix, fakeS3PageSize entries at most: each blob as its current
+// version, "null", then each earlier version and delete marker the store keeps.
+// A truncated listing names no markers to go on from: DeletePrefix lists again
+// from the start.
+func listS3Versions(store *fakeStore, rw http.ResponseWriter, req *http.Request, status int) {
+	if status != http.StatusOK {
+		writeS3Error(rw, status)
+		return
+	}
+
+	prefix := req.URL.Query().Get("prefix")
+	modified := fakeModTime.Format("2006-01-02T15:04:05.000Z")
+
+	var entries []string
+	for _, key := range store.keys(prefix) {
+		content, _ := store.blob(key)
+		entries = append(entries, fmt.Sprintf(`<Version><Key>%s</Key><VersionId>%s</VersionId><IsLatest>true</IsLatest>`+
+			`<LastModified>%s</LastModified><ETag>%s</ETag><Size>%d</Size><StorageClass>STANDARD</StorageClass></Version>`,
+			html.EscapeString(key), s3NullVersion, modified, html.EscapeString(s3ETag(content)), len(content)))
+	}
+
+	for _, v := range store.kept(prefix) {
+		element := "Version"
+		if v.marker {
+			element = "DeleteMarker"
+		}
+
+		entries = append(entries, fmt.Sprintf(`<%s><Key>%s</Key><VersionId>%s</VersionId><IsLatest>false</IsLatest><LastModified>%s</LastModified></%s>`,
+			element, html.EscapeString(v.key), html.EscapeString(v.id), modified, element))
+	}
+
+	page := entries[:min(len(entries), fakeS3PageSize)]
+
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>`)
+	b.WriteString(`<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>my-bucket</Name>`)
+	fmt.Fprintf(&b, `<Prefix>%s</Prefix><MaxKeys>%d</MaxKeys><IsTruncated>%t</IsTruncated>`, html.EscapeString(prefix), fakeS3PageSize, len(page) < len(entries))
+	b.WriteString(strings.Join(page, ""))
+	b.WriteString(`</ListVersionsResult>`)
+
+	rw.Header().Set("Content-Type", "application/xml")
+	fmt.Fprint(rw, b.String())
+}
+
+// deleteS3Objects answers a DeleteObjects request: each version it names is
+// deleted, unless it is held, which is refused with AccessDenied, failing, which
+// is answered InternalError, or gone, which is answered NoSuchVersion. A quiet
+// request is answered its failures alone.
+func deleteS3Objects(store *fakeStore, rw http.ResponseWriter, req *http.Request, status int) {
+	if status != http.StatusOK {
+		writeS3Error(rw, status)
+		return
+	}
+
+	var request struct {
+		Objects []struct {
+			Key       string `xml:"Key"`
+			VersionID string `xml:"VersionId"`
+		} `xml:"Object"`
+		Quiet bool `xml:"Quiet"`
+	}
+
+	if err := xml.NewDecoder(req.Body).Decode(&request); err != nil {
+		rw.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+
+	for _, obj := range request.Objects {
+		key, version := html.EscapeString(obj.Key), html.EscapeString(obj.VersionID)
+		if store.fails(obj.Key, obj.VersionID) {
+			fmt.Fprintf(&b, `<Error><Key>%s</Key><VersionId>%s</VersionId><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message></Error>`, key, version)
+			continue
+		}
+
+		var answer fakeDelete
+		if obj.VersionID == s3NullVersion {
+			answer = store.deleteCurrent(obj.Key, obj.VersionID)
+		} else {
+			answer = store.deleteKept(obj.Key, obj.VersionID, false)
+		}
+
+		switch {
+		case answer == fakeRefused:
+			fmt.Fprintf(&b, `<Error><Key>%s</Key><VersionId>%s</VersionId><Code>AccessDenied</Code><Message>Access Denied</Message></Error>`, key, version)
+		case answer == fakeMissing:
+			fmt.Fprintf(&b, `<Error><Key>%s</Key><VersionId>%s</VersionId><Code>NoSuchVersion</Code><Message>The specified version does not exist.</Message></Error>`, key, version)
+		case !request.Quiet:
+			fmt.Fprintf(&b, `<Deleted><Key>%s</Key><VersionId>%s</VersionId></Deleted>`, key, version)
+		}
+	}
+
+	b.WriteString(`</DeleteResult>`)
 
 	rw.Header().Set("Content-Type", "application/xml")
 	fmt.Fprint(rw, b.String())

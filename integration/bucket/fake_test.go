@@ -24,6 +24,17 @@ type fakeRequest struct {
 // fakeModTime is when every blob a fakeStore holds was last modified.
 var fakeModTime = time.Date(2024, time.January, 2, 3, 4, 5, 0, time.UTC)
 
+// fakeVersion is what a fakeStore keeps of a blob beside its current content,
+// under an id of its own: an earlier version, a delete marker of S3, or a
+// snapshot of Blob Storage. A provider lists them with the blobs when it is asked
+// for versions.
+type fakeVersion struct {
+	key      string
+	id       string
+	marker   bool
+	snapshot bool
+}
+
 // fakeStore is an httptest server standing for a storage service. It records
 // every request, and answers each with what the provider's respond function
 // writes for the status the test sets: 200, or the error the test wants the driver
@@ -39,6 +50,31 @@ type fakeStore struct {
 
 	// blobs are the blobs the store holds, by key, the bucket's name left out.
 	blobs map[string]string
+
+	// versions are what the store keeps beside its blobs, in the order they were
+	// kept.
+	versions []fakeVersion
+
+	// versioned makes a delete of a blob keep its current content as an earlier
+	// version, as a Blob Storage container keeping versions does.
+	versioned bool
+
+	// held are the versions a delete is refused for, by key and id, as a version
+	// under a legal hold is.
+	held map[[2]string]bool
+
+	// failing are the versions a batch delete of S3 fails on, by key and id, as S3
+	// fails on one with an InternalError another request may get past.
+	failing map[[2]string]bool
+
+	// keepOnDelete makes every delete of a version answer that it succeeded,
+	// and keep the version: a service whose listings lag behind its deletes looks
+	// so.
+	keepOnDelete bool
+
+	// redirect, when set, is the URL every request but a token exchange is
+	// redirected to with a 307, its path and query appended.
+	redirect string
 
 	// beforeRead, when set, runs before a read of a blob's content is answered,
 	// with the read's number, the first being 1. It may hold the read there, to
@@ -57,7 +93,7 @@ type fakeStore struct {
 func newFakeStore(t *testing.T, respond func(store *fakeStore, rw http.ResponseWriter, req *http.Request, status int)) *fakeStore {
 	t.Helper()
 
-	store := &fakeStore{blobs: map[string]string{}}
+	store := &fakeStore{blobs: map[string]string{}, held: map[[2]string]bool{}, failing: map[[2]string]bool{}}
 	store.status.Store(http.StatusOK)
 	store.Server = httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		store.mu.Lock()
@@ -67,7 +103,13 @@ func newFakeStore(t *testing.T, respond func(store *fakeStore, rw http.ResponseW
 			query:         req.URL.RawQuery,
 			authorization: req.Header.Get("Authorization"),
 		})
+		redirect := store.redirect
 		store.mu.Unlock()
+
+		if redirect != "" && req.URL.Path != "/token" {
+			http.Redirect(rw, req, redirect+req.URL.RequestURI(), http.StatusTemporaryRedirect)
+			return
+		}
 
 		respond(store, rw, req, int(store.status.Load()))
 	}))
@@ -122,6 +164,176 @@ func (store *fakeStore) keys(prefix string) []string {
 	}
 
 	return keys
+}
+
+// keep keeps v beside the store's blobs.
+func (store *fakeStore) keep(v fakeVersion) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	store.versions = append(store.versions, v)
+}
+
+// kept returns what the store keeps beside its blobs under prefix, sorted by key
+// as a provider lists them, then in the order they were kept.
+func (store *fakeStore) kept(prefix string) []fakeVersion {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	var found []fakeVersion
+	for _, v := range store.versions {
+		if strings.HasPrefix(v.key, prefix) {
+			found = append(found, v)
+		}
+	}
+
+	slices.SortStableFunc(found, func(a, b fakeVersion) int { return strings.Compare(a.key, b.key) })
+	return found
+}
+
+// hold makes a delete of the version id of key refused.
+func (store *fakeStore) hold(key, id string) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	store.held[[2]string{key, id}] = true
+}
+
+// failOn makes a batch delete of S3 fail on the version id of key.
+func (store *fakeStore) failOn(key, id string) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	store.failing[[2]string{key, id}] = true
+}
+
+// fails reports whether a batch delete of S3 fails on the version id of key.
+func (store *fakeStore) fails(key, id string) bool {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	return store.failing[[2]string{key, id}]
+}
+
+// setVersioned sets fakeStore.versioned.
+func (store *fakeStore) setVersioned() {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	store.versioned = true
+}
+
+// isVersioned reports fakeStore.versioned.
+func (store *fakeStore) isVersioned() bool {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	return store.versioned
+}
+
+// isCurrent reports whether the blob at key has a current version: whether the
+// store holds it, in a store keeping versions.
+func (store *fakeStore) isCurrent(key string) bool {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	_, ok := store.blobs[key]
+	return ok && store.versioned
+}
+
+// hasSnapshots reports whether the store keeps a snapshot of the blob at key.
+func (store *fakeStore) hasSnapshots(key string) bool {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	return slices.ContainsFunc(store.versions, func(v fakeVersion) bool { return v.key == key && v.snapshot })
+}
+
+// dropSnapshots deletes the snapshots of the blob at key, unless the store keeps
+// what it deletes.
+func (store *fakeStore) dropSnapshots(key string) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	if !store.keepOnDelete {
+		store.versions = slices.DeleteFunc(store.versions, func(v fakeVersion) bool { return v.key == key && v.snapshot })
+	}
+}
+
+// keepDeleted sets fakeStore.keepOnDelete.
+func (store *fakeStore) keepDeleted() {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	store.keepOnDelete = true
+}
+
+// redirectTo sets fakeStore.redirect.
+func (store *fakeStore) redirectTo(url string) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	store.redirect = url
+}
+
+// fakeDelete is what a fakeStore answers a delete of one version with.
+type fakeDelete int
+
+const (
+	fakeDeleted fakeDelete = iota
+	fakeMissing
+	fakeRefused
+)
+
+// deleteKept deletes the version id of key that the store keeps beside its
+// blobs, a snapshot when snapshot is set: refused when it is held, kept when the
+// store keeps what it deletes, and missing when there is none.
+func (store *fakeStore) deleteKept(key, id string, snapshot bool) fakeDelete {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	if store.held[[2]string{key, id}] {
+		return fakeRefused
+	}
+
+	i := slices.IndexFunc(store.versions, func(v fakeVersion) bool {
+		return v.key == key && v.id == id && v.snapshot == snapshot
+	})
+	if i < 0 {
+		return fakeMissing
+	}
+
+	if !store.keepOnDelete {
+		store.versions = slices.Delete(store.versions, i, i+1)
+	}
+
+	return fakeDeleted
+}
+
+// deleteCurrent deletes the current content of the blob at key, which id names:
+// refused when it is held, kept when the store keeps what it deletes, and missing
+// when there is none. A store keeping versions keeps it as an earlier version,
+// under id.
+func (store *fakeStore) deleteCurrent(key, id string) fakeDelete {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	if store.held[[2]string{key, id}] {
+		return fakeRefused
+	}
+
+	if _, ok := store.blobs[key]; !ok {
+		return fakeMissing
+	}
+
+	if !store.keepOnDelete {
+		delete(store.blobs, key)
+		if store.versioned {
+			store.versions = append(store.versions, fakeVersion{key: key, id: id})
+		}
+	}
+
+	return fakeDeleted
 }
 
 // onRead sets what runs before a read of a blob's content is answered: see
@@ -225,15 +437,15 @@ func writeRange(rw http.ResponseWriter, req *http.Request, content string) bool 
 	return true
 }
 
-// newDecoy starts a server standing for wherever a hostile environment points a
-// provider: the endpoint, the token service or the metadata server it names. Any
-// request reaching it fails the test, since a driver must follow nothing the
-// environment names.
+// newDecoy starts a server standing for wherever a request must never go: the
+// endpoint, the token service or the metadata server a hostile environment
+// names, or where a storage service redirects a request. Any request reaching it
+// fails the test, since a driver must follow neither.
 func newDecoy(t *testing.T) *httptest.Server {
 	t.Helper()
 
 	decoy := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
-		t.Errorf("a request reached the endpoint the environment names: %s %s", req.Method, req.URL.Path)
+		t.Errorf("a request reached a decoy: %s %s", req.Method, req.URL.Path)
 		rw.WriteHeader(http.StatusForbidden)
 	}))
 	t.Cleanup(decoy.Close)

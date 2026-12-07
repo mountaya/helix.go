@@ -14,8 +14,9 @@ type Config struct {
 	// Name identifies this connection in health output, error context and
 	// telemetry, where every span carries it as "bucket.name". Two buckets
 	// attached to the same Service — uploads and exports, say — are told apart by
-	// it, so they must not share it. Defaults to the integration's identifier,
-	// "bucket", when left empty.
+	// it, so they must not share it. Buckets opened with Open are attached to
+	// none, and may. Defaults to the integration's identifier, "bucket", when
+	// left empty.
 	Name string `json:"name"`
 
 	// Driver is the storage provider, with everything needed to reach it: one of
@@ -66,6 +67,12 @@ type Config struct {
 	// requests may go: one whose dialer refuses some destinations keeps every
 	// request of this connection away from them.
 	//
+	// With it set, no request follows a redirect: the storage service would decide
+	// where the request goes next, rather than the caller. A redirect fails the
+	// request as the provider's SDK fails any answer it does not expect, and
+	// nothing is sent where it points. Without it, each SDK follows the redirects
+	// its own client follows.
+	//
 	// The local driver sends no request, and ignores it. It is never encoded to
 	// JSON.
 	//
@@ -111,7 +118,8 @@ type Config struct {
 	//     hangs leaves every replica ready.
 	//
 	// Set it for a service whose work does not all need the bucket, and that
-	// handles a failed operation itself.
+	// handles a failed operation itself. A bucket opened with Open never gates
+	// the readiness, optional or not; Optional only spares it the listing.
 	//
 	// Default:
 	//

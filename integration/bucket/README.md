@@ -9,7 +9,9 @@ providers through drivers. It is a **dependency** integration: calling
 `bucket.Connect(ctx, svc, cfg)` opens the bucket, checks that it can be listed
 (unless it is [optional](#optional-buckets)), and registers it with the Service
 through `service.Attach()`. The Service owns its lifecycle from then on; the
-`bucket.Bucket` you get back can read, write and list blobs, not close the bucket.
+`bucket.Bucket` you get back can read, write, list and delete blobs, not close the
+bucket. A bucket opened for one piece of work is opened with `bucket.Open`
+instead, and closed by you: see [Buckets you close](#buckets-you-close).
 
 Supported drivers:
 - [Amazon S3](https://aws.amazon.com/s3/), and S3-compatible services such as MinIO,
@@ -30,7 +32,8 @@ $ go get github.com/mountaya/helix.go/integration/bucket
 
 - `Name` (`string`) — Identifies the connection in health output, error context and
   telemetry (`bucket.name`). Two buckets attached to the same Service must have
-  different names. Default: `"bucket"`.
+  different names; buckets opened with `Open` are attached to none, and may share
+  one. Default: `"bucket"`.
 - `Driver` (`bucket.Driver`) — Storage provider, with everything needed to reach
   it: one of `bucket.DriverS3{…}`, `bucket.DriverAzure{…}`,
   `bucket.DriverGoogleCloud{…}` or `bucket.DriverLocal{}`, each holding the fields
@@ -44,7 +47,8 @@ $ go get github.com/mountaya/helix.go/integration/bucket
   Default: `""`, the bucket root (`"/"` is the root too).
 - `Transport` (`http.RoundTripper`) — The transport the S3, Google Cloud and Azure
   drivers send every request through, retries and Google Cloud's token exchange
-  included. The local driver ignores it. Default: each provider SDK's own. See
+  included; with it set, no request follows a redirect. The local driver ignores
+  it. Default: each provider SDK's own. See
   [Choosing where requests go](#choosing-where-requests-go).
 - `HedgeAfter` (`time.Duration`) — How long a range read may go without completing
   before a second, identical read is sent beside it. Default: `0`, which never
@@ -75,7 +79,9 @@ credentials it holds. Nor is a `Transport`.
 - `Endpoint` (`string`) — URL of the service requests are sent to, when it is not
   Amazon S3: an S3-compatible service or a VPC endpoint, such as
   `"http://localhost:9000"`. Requests are path-style (the bucket in the URL path),
-  which every S3-compatible service accepts.
+  which every S3-compatible service accepts. `DeletePrefix` needs more of the
+  service than the other methods: its `ListObjectVersions` and `DeleteObjects`
+  (see [Deleting under a prefix](#deleting-under-a-prefix)).
 - `AccessKeyID` (`string`) — Access key of the static key pair the requests are
   signed with. **Required**.
 - `SecretAccessKey` (`string`) — Secret key of that key pair. **Required**.
@@ -131,8 +137,11 @@ exchange must succeed for the emulator to be reached.
 
 The identity needs permission to **list** the bucket (`s3:ListBucket`,
 `storage.objects.list`, or listing blobs on Azure) as well as to read and write
-blobs: `Connect` and the readiness probe both check that the bucket can be listed,
-unless the bucket is optional, and `List` lists it.
+blobs: `Connect`, `Open` and the readiness probe all check that the bucket can be
+listed, unless the bucket is optional, and `List` lists it. `DeletePrefix` lists
+and deletes versions: on S3 it needs `s3:ListBucketVersions` and
+`s3:DeleteObjectVersion`, and on Cloud Storage `storage.objects.list` and
+`storage.objects.delete`. An Azure account key may do both.
 
 ## Usage
 
@@ -240,6 +249,37 @@ b, err := bucket.Connect(ctx, svc, bucket.Config{
   `ctx`: a missing bucket or directory, refused credentials, an unreachable
   endpoint. The driver's message is in the entry's `reason` extension. An
   optional bucket is not listed, so only the first can happen to it.
+
+### Buckets you close
+
+`Connect` suits the buckets a Service holds for its whole life. A bucket opened
+for one piece of work and closed after it — one per storage a Service reaches on
+someone else's behalf, say — is opened with `Open`, which attaches it to no
+Service:
+
+```go
+b, err := bucket.Open(ctx, svc, bucket.Config{
+  Name:   "storage",
+  Bucket: "their-bucket",
+  Driver: driver,
+})
+if err != nil {
+  return err
+}
+defer b.Close()
+```
+
+`Open` checks that the bucket can be listed and returns the errors `Connect`
+returns, and an optional bucket is not listed either. The `bucket.Owned` it hands
+back is a `bucket.Bucket` with a `Close` you call once done: the Service neither
+closes it when it stops nor lists it for its readiness, so a bucket that cannot be
+reached never makes a replica unready. `Open` may be called once the Service has
+started, when `Connect` can no longer attach anything, and any number of buckets
+may share a `Name`. `svc` supplies the telemetry, which is the same as a connected
+bucket's.
+
+`Close` closes the bucket, once however often it is called, and every operation
+after it fails.
 
 ### Reading
 
@@ -374,6 +414,59 @@ if bucket.IsNotFound(err) {
 }
 ```
 
+### Deleting under a prefix
+
+`DeletePrefix` deletes every blob under a prefix, the blobs `List` finds there,
+and every earlier version of each that the provider keeps, so that nothing under
+the prefix is left to restore. It returns how many it deleted:
+
+```go
+deleted, err := b.DeletePrefix(ctx, "exports/2025/")
+switch {
+case errors.Is(err, bucket.ErrDeleteRefused):
+  // A version is under a legal hold or a retention period, or the credentials
+  // may not delete it: a retry would be refused too.
+case err != nil:
+  // A listing or a delete failed on the way: a retry may get further.
+}
+// Either way, what was deleted stays deleted, and is counted in deleted.
+```
+
+| Driver | What it deletes |
+|---|---|
+| S3 | every version and delete marker, the version `"null"` of an object written while the bucket kept no versions included |
+| Google Cloud | every generation, live and noncurrent |
+| Azure | every blob, version and snapshot |
+| Local | every file |
+
+It lists a page at a time and deletes what the page holds, until a listing finds
+nothing left: that last listing is the check that nothing is. A blob written under
+the prefix while it runs is deleted too. Once `ctx` ends, it stops before its next
+round and returns the context's error. An empty prefix, which would name the
+whole bucket, is refused with a `VALIDATION_FAILED` error before anything is
+listed. A copy a provider keeps hidden after a delete, under the soft delete of
+Cloud Storage or Blob Storage, is beyond its reach.
+
+A version the provider refuses to delete fails it with an error wrapping
+`bucket.ErrDeleteRefused`, alongside the provider's own error when there is one.
+The refusal is permanent: a retry meets it again until whatever protects the
+version is lifted. Any other error is a failure on the way, which a retry may get
+past.
+
+| Driver | What `ErrDeleteRefused` stands for |
+|---|---|
+| S3 | a version of a batch delete answered `AccessDenied` (a legal hold, a retention period, or an identity that may not delete it), or `InvalidRequest`, which MinIO answers for a version it locks |
+| Google Cloud | a generation's delete answered `403 Forbidden`: a hold, a retention policy or the object's own retention, or an account that may not delete it |
+| Azure | a delete answered `BlobImmutableDueToPolicy` (a retention policy or a legal hold), or `403 Forbidden` |
+| Local | never reported |
+
+On an S3-compatible service, `DeletePrefix` needs the service to implement
+`ListObjectVersions` and `DeleteObjects`, as Amazon S3 does: check that yours
+implements both before relying on it. It lists and deletes versions with them, and
+never falls back to deleting what `List` finds, which would leave the earlier
+versions behind. A service that answers either with an error fails it, before
+anything is deleted.
+
 ### Listing
 
 `List` returns the blobs whose key starts with a prefix — every one under it, not
@@ -432,6 +525,12 @@ b, err := bucket.Connect(ctx, svc, bucket.Config{
 It replaces each SDK's own transport, timeouts and proxy settings included: set on
 it whatever of those you need. The local driver sends no request, and ignores it.
 
+With a `Transport` set, no request follows a redirect, which would let the
+storage service choose where the request goes next: the redirect fails the
+request as any answer the provider's SDK does not expect, and nothing is sent
+where it points. Without one, each SDK follows the redirects its own client
+follows: the S3 client follows a `307` or a `308` to any host.
+
 ### Optional buckets
 
 A bucket that serves part of the Service's work, and that the Service can keep
@@ -451,16 +550,24 @@ error returned to you, recorded on the operation's span, and measured under
 by `bucket.name`, is how to watch an optional bucket: unlike the HTTP client and
 ClickHouse, the bucket has no background probe and no reachability gauge.
 
+A bucket opened with `Open` never gates the readiness, optional or not: `Optional`
+only spares it the listing `Open` would make.
+
 ### Storage you do not own
 
 `RedactIdentifiers` keeps the names of what the connection reaches out of its
 telemetry, for storage whose names are not yours to export. No span carries the
 bucket's name (`bucket.bucket`), the subfolder (`bucket.subfolder`), the endpoint
-(`bucket.endpoint`), a key (`bucket.key`) or a listing's prefix (`bucket.prefix`),
-and an error is recorded as the kind of failure alone — `blob operation failed
+(`bucket.endpoint`), a key (`bucket.key`) or a prefix (`bucket.prefix`), and an
+error is recorded as the kind of failure alone — `blob operation failed
 (code=PermissionDenied)` — since the driver's text quotes the key, and, for a Blob
-Storage error or a transport error, the URL of the request. Measurements never
-carry any of them.
+Storage error or a transport error, the URL of the request. The code is the one
+the Go CDK gives the failure, also for the calls `DeletePrefix` makes with the
+provider's own client to list and delete versions, which the Go CDK never sees.
+A batch deletion S3 answered with an error for some versions is recorded by its
+counts alone, `storage service refused to delete 1 of 3 blob versions`, and a
+version Cloud Storage or Blob Storage refused as `storage service refused to
+delete a blob version`. Measurements never carry any of them.
 
 What stays is what names the connection rather than the storage: the operations'
 names, `bucket.name`, `bucket.driver` and, for S3, `bucket.region`. Choose a
@@ -472,7 +579,8 @@ driver wrote them, and can name all of the above: record them with the same care
 `CheckHealth` lists the bucket, the same check `Connect` makes. When it fails, the
 Service's readiness probe answers a generic `503` with no detail; the failure, with
 the driver's message in its `reason`, goes to the log and the span. An optional
-bucket is reported healthy without a listing.
+bucket is reported healthy without a listing. A bucket opened with `Open` is no
+dependency of the Service, and its readiness never lists it.
 
 ## Telemetry
 
@@ -488,12 +596,14 @@ Every operation is a `client` span named after the method:
 - `Bucket: Write`
 - `Bucket: NewWriter` — ends when the writer is closed
 - `Bucket: Delete`
+- `Bucket: DeletePrefix` — covers every round of listing and deleting
 
 Every span carries:
 - `bucket.name`
 - `bucket.driver` — `"s3"`, `"azure"`, `"google"` or `"local"`
 - `bucket.bucket`
-- `bucket.key` — on every span but `List`'s, which carries `bucket.prefix`
+- `bucket.key` — on every span but `List`'s and `DeletePrefix`'s, which carry
+  `bucket.prefix`
 
 When set, these are carried as well:
 - `bucket.subfolder`
@@ -503,6 +613,10 @@ When set, these are carried as well:
 With `HedgeAfter` set, a `ReadRange` span also carries:
 - `bucket.hedge.sent` — whether a hedge was sent
 - `bucket.hedge.answered` — when one was, whether its answer is the one returned
+
+A `DeletePrefix` span also carries:
+- `bucket.deleted` — how many versions, delete markers and snapshots it deleted,
+  before it failed when it did
 
 A credential is never carried. With `RedactIdentifiers` set, neither are
 `bucket.bucket`, `bucket.key`, `bucket.prefix`, `bucket.subfolder` nor
@@ -526,9 +640,10 @@ instrumentation scope, so one operation is one span.
 
 - `bucket.operation.duration` (histogram, seconds) — duration of every operation,
   with the attributes `bucket.name`, `bucket.operation` (`Exists`, `Read`,
-  `NewReader`, `ReadRange`, `List`, `Write`, `NewWriter`, `Delete`) and
-  `bucket.outcome` (`ok` or `error`). A streamed operation is measured until its
-  reader or writer is closed, and a listing until the range over it ends.
+  `NewReader`, `ReadRange`, `List`, `Write`, `NewWriter`, `Delete`,
+  `DeletePrefix`) and `bucket.outcome` (`ok` or `error`). A streamed operation is
+  measured until its reader or writer is closed, and a listing until the range
+  over it ends.
 
 The Go CDK also records `gocloud.dev/blob/latency`, `gocloud.dev/blob/bytes_read`
 and `gocloud.dev/blob/bytes_written` through the global meter provider.
@@ -545,7 +660,11 @@ and `gocloud.dev/blob/bytes_written` through the global meter provider.
   `NO_PROXY`) still apply, as for any Go HTTP client, unless a `Transport` is set:
   then they apply only if it reads them.
 - With a `Transport` set, no cloud driver sends a request any other way, the
-  token exchange of Google Cloud included.
+  token exchange of Google Cloud included, nor follows a redirect.
+- `DeletePrefix` refuses an empty prefix, and reaches the blobs `List` finds under
+  the prefix it is given, under `Subfolder`, and no other. It never bypasses a
+  legal hold or a retention period: the provider refuses the version, and it
+  reports `ErrDeleteRefused`.
 - An `Endpoint` with credentials, a query or a fragment is refused. An `http://`
   endpoint is plaintext: keep it to a local emulator.
 - A relative directory for the local driver is resolved against the working

@@ -109,6 +109,49 @@ type Bucket interface {
 	//
 	// Returns an error wrapping ErrNotFound when there is no blob at key.
 	Delete(ctx context.Context, key string) error
+
+	// DeletePrefix deletes every blob whose key starts with prefix, the blobs
+	// List finds under it, and every earlier version of each that the provider
+	// keeps: the versions and delete markers of an S3 bucket that keeps versions,
+	// the noncurrent generations of Cloud Storage, the versions and snapshots of
+	// Blob Storage. It returns how many it deleted, each version, delete marker
+	// and snapshot counting once.
+	//
+	// It lists a page at a time and deletes what the page holds, until a listing
+	// finds nothing left under prefix: that last listing is the check that
+	// nothing is. A blob written under prefix while it runs is deleted too, so a
+	// writer that never stops keeps it running for as long as ctx allows.
+	//
+	// prefix must not be empty, or a validation error is returned without
+	// anything being listed: an empty prefix would name the whole bucket, or the
+	// whole Subfolder.
+	//
+	// A version the provider refuses to delete, such as one under a legal hold or
+	// a retention period, fails it with an error wrapping ErrDeleteRefused, which
+	// a retry would meet again. Any other error is a failure on the way, a listing
+	// or a delete that did not go through, which a retry may get past. Once ctx
+	// ends, it stops before its next round, with ctx's error. In each case, what
+	// was deleted before stays deleted, and is counted. A copy the provider keeps
+	// hidden after a delete, under the soft delete of Cloud Storage or Blob
+	// Storage, is beyond its reach.
+	//
+	// On an S3-compatible service, it needs the service to implement
+	// ListObjectVersions and DeleteObjects, as Amazon S3 does: it lists and
+	// deletes versions with them, and never falls back to deleting what List
+	// finds, which would leave the earlier versions behind. A service that
+	// answers either with an error fails it, before anything is deleted.
+	DeletePrefix(ctx context.Context, prefix string) (int, error)
+}
+
+// Owned is a Bucket its caller owns: the one Open returns. No Service holds it,
+// so its caller closes it once done with it.
+type Owned interface {
+	Bucket
+
+	// Close closes the bucket, then what the driver opened beside it. Only the
+	// first call does anything; a later one returns nil. Every operation after
+	// it fails.
+	Close() error
 }
 
 // openBucket opens the bucket a valid Config names through its driver, along with
@@ -119,7 +162,8 @@ var openBucket = func(ctx context.Context, cfg *Config) (*blob.Bucket, io.Closer
 }
 
 // connection is the Bucket handed to the caller. Its lifecycle is reachable only
-// through dependency, which is what the Service holds.
+// through dependency, which is what the Service holds, or through owned, which is
+// what Open hands its caller.
 type connection struct {
 
 	// inst names this connection to the telemetry pipeline. Every span below is
@@ -130,9 +174,13 @@ type connection struct {
 	// client is the connection made with the Bucket client.
 	client *blob.Bucket
 
-	// driver is Config.Driver, which knows how its provider refuses a range and
-	// lists an entity tag.
+	// driver is Config.Driver, which knows how its provider refuses a range,
+	// lists an entity tag and deletes every version under a prefix.
 	driver Driver
+
+	// bucket is Config.Bucket, which a driver names when it reaches past the Go
+	// CDK to its provider's own client.
+	bucket string
 
 	// owned is what the driver opened beside the bucket and the connection closes
 	// after it — the Cloud Storage client — or nil when there is nothing.
@@ -170,7 +218,52 @@ type connection struct {
 //
 // An optional bucket (Config.Optional) is not listed: Connect sends no request,
 // and fails only when the driver cannot open the bucket at all.
+//
+// A bucket the Service does not hold for its whole life, such as one opened for
+// a single piece of work, is opened with Open instead.
 func Connect(ctx context.Context, svc *service.Service, cfg Config) (Bucket, error) {
+	conn, err := newConnection(ctx, svc, &cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	// Hand the connection to the Service, which owns its lifecycle from here. A
+	// Service that refuses it owns nothing, so the bucket is closed here.
+	if err := service.Attach(svc, cfg.name(), dependency{conn: conn}); err != nil {
+		_ = conn.close()
+		return nil, err
+	}
+
+	return conn, nil
+}
+
+// Open opens the bucket cfg describes and checks that it can be reached, as
+// Connect does, but attaches it to no Service: its caller owns it, and closes it.
+// The Service neither closes it when it stops nor lists it for its readiness, so
+// a bucket that cannot be reached never makes a replica unready.
+//
+// It suits a bucket opened for one piece of work and closed after it, of which a
+// Service may hold many at once, such as one per storage it reaches on someone
+// else's behalf. Unlike Connect, it may be called once the Service has started,
+// and any number of buckets may share a Name. svc supplies the telemetry, which
+// is the same as a connected bucket's.
+//
+// It returns the errors Connect returns, and an optional bucket
+// (Config.Optional) is not listed either. A bucket Open opened and then failed to
+// reach is closed before it returns.
+func Open(ctx context.Context, svc *service.Service, cfg Config) (Owned, error) {
+	conn, err := newConnection(ctx, svc, &cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	return owned{connection: conn}, nil
+}
+
+// newConnection validates cfg, opens the bucket it describes and, unless it is
+// optional, checks that the bucket can be listed: what Connect and Open share,
+// all of it but who holds the connection afterwards.
+func newConnection(ctx context.Context, svc *service.Service, cfg *Config) (*connection, error) {
 
 	// No need to continue if Config is not valid.
 	if err := cfg.sanitize(); err != nil {
@@ -181,7 +274,7 @@ func Connect(ctx context.Context, svc *service.Service, cfg Config) (Bucket, err
 		Identifier:     identifier,
 		Humanized:      humanized,
 		Name:           cfg.name(),
-		Attributes:     instrumentAttributes(&cfg),
+		Attributes:     instrumentAttributes(cfg),
 		TracerProvider: service.TracerProvider(svc),
 		MeterProvider:  service.MeterProvider(svc),
 		Propagator:     service.Propagator(svc),
@@ -190,7 +283,7 @@ func Connect(ctx context.Context, svc *service.Service, cfg Config) (Bucket, err
 		return nil, err
 	}
 
-	client, owned, err := open(ctx, &cfg)
+	client, owned, err := open(ctx, cfg)
 	if err != nil {
 		return nil, errorstack.Wrap(err, "Failed to open bucket",
 			errorstack.WithCode(errorstack.CodeServiceUnavailable),
@@ -202,6 +295,7 @@ func Connect(ctx context.Context, svc *service.Service, cfg Config) (Bucket, err
 		inst:       inst,
 		client:     client,
 		driver:     cfg.Driver,
+		bucket:     cfg.Bucket,
 		owned:      owned,
 		optional:   cfg.Optional,
 		redacted:   cfg.RedactIdentifiers,
@@ -221,13 +315,6 @@ func Connect(ctx context.Context, svc *service.Service, cfg Config) (Bucket, err
 				errorstack.WithExtension("reason", integration.NormalizeErrorMessage(err)),
 			)
 		}
-	}
-
-	// Hand the connection to the Service, which owns its lifecycle from here. A
-	// Service that refuses it owns nothing, so the bucket is closed here.
-	if err := service.Attach(svc, cfg.name(), dependency{conn: conn}); err != nil {
-		_ = conn.close()
-		return nil, err
 	}
 
 	return conn, nil
@@ -286,10 +373,19 @@ func (conn *connection) keyAttrs(key string) []attribute.KeyValue {
 	return []attribute.KeyValue{attrKeyKey.String(key)}
 }
 
-// recordError records err on op under msg, redacted when the connection redacts
-// its identifiers. See recordError.
+// recordError records err on op under msg, as op.RecordError does: as it is, or,
+// when the connection redacts its identifiers, as redact makes it. A nil err
+// records nothing.
 func (conn *connection) recordError(op *integration.Operation, msg string, err error) {
-	recordError(op, msg, err, conn.redacted)
+	if err == nil {
+		return
+	}
+
+	if conn.redacted {
+		err = redact(err, conn.driver)
+	}
+
+	op.RecordError(msg, err)
 }
 
 // Exists reports whether a blob exists at key.
@@ -346,7 +442,7 @@ func (conn *connection) NewReader(ctx context.Context, key string) (io.ReadClose
 		return nil, err
 	}
 
-	return &reader{r: r, ctx: ctx, op: op, redacted: conn.redacted}, nil
+	return &reader{r: r, ctx: ctx, op: op, conn: conn}, nil
 }
 
 // Write writes bytes representation of blob at key, with some optional options.
@@ -377,7 +473,7 @@ func (conn *connection) NewWriter(ctx context.Context, key string, opts *Options
 		return nil, err
 	}
 
-	return &writer{w: w, ctx: ctx, op: op, redacted: conn.redacted}, nil
+	return &writer{w: w, ctx: ctx, op: op, conn: conn}, nil
 }
 
 // Delete deletes existing blob at key.
